@@ -164,6 +164,8 @@ watch(showing, async () => {
 })
 
 const MAX_LIVE_LOG_RECORDS = 3000
+const ERROR_DEDUP_WINDOW_MS = 3000
+const recentErrorTimestamps = new Map<string, number>()
 
 let unListenLogEvent: () => void | undefined
 onMounted(() => {
@@ -185,11 +187,26 @@ onMounted(() => {
       triggerRef(liveLogRecords)
 
       if (logRecord.level === 'ERROR') {
-        notification.error({
-          title: (logRecord.fields['err_title'] as string) || 'Error',
-          description: (logRecord.fields['message'] as string) || 'Unknown Error',
-          duration: 0,
-        })
+        const title = (logRecord.fields['err_title'] as string) || 'Error'
+        const description = (logRecord.fields['message'] as string) || 'Unknown Error'
+        const dedupKey = `${title}\n${description.slice(0, 120)}`
+        const now = Date.now()
+        const prev = recentErrorTimestamps.get(dedupKey)
+        if (prev === undefined || now - prev > ERROR_DEDUP_WINDOW_MS) {
+          recentErrorTimestamps.set(dedupKey, now)
+          if (recentErrorTimestamps.size > 100) {
+            for (const [key, ts] of recentErrorTimestamps) {
+              if (now - ts > ERROR_DEDUP_WINDOW_MS) {
+                recentErrorTimestamps.delete(key)
+              }
+            }
+          }
+          notification.error({
+            title,
+            description,
+            duration: 0,
+          })
+        }
       }
     })
     .then((unListenFn) => {

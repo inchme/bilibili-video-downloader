@@ -11,10 +11,7 @@ use parking_lot::RwLock;
 use prost::Message;
 use reqwest::StatusCode;
 use reqwest_middleware::ClientWithMiddleware;
-use reqwest_retry::{
-    DefaultRetryableStrategy, Jitter, RetryTransientMiddleware, Retryable, RetryableStrategy,
-    policies::ExponentialBackoff,
-};
+use reqwest_retry::{Jitter, RetryTransientMiddleware, policies::ExponentialBackoff};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use tauri::{
@@ -25,6 +22,7 @@ use tokio::{sync::Semaphore, task::JoinSet};
 use tracing::{Instrument, instrument};
 
 use crate::{
+    bili_cookies::{BiliSessionCookies, current_unix_secs, hmac_sha256_hex},
     config::ProxyMode,
     extensions::{AppHandleExt, EyreReportToMessage},
     protobuf::DmSegMobileReply,
@@ -45,10 +43,16 @@ use crate::{
 };
 
 const USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/136.0.0.0 Safari/537.36";
+const FALLBACK_USER_AGENT: &str = "curl/8.7.1";
 const REFERRER: &str = "https://www.bilibili.com/";
+const ORIGIN: &str = "https://www.bilibili.com";
+const DM_IMG_INTER: &str = r#"{"ds":[],"wh":[0,0,0],"of":[0,0,0]}"#;
 const API_CONCURRENCY_LIMIT: usize = 4;
 const DANMAKU_SEG_CONCURRENCY: usize = 6;
 const CONTENT_LENGTH_PROBE_BATCH_SIZE: usize = 3;
+const SESSION_INIT_COOLDOWN: Duration = Duration::from_secs(30);
+const SESSION_FORCE_REFRESH_COOLDOWN: Duration = Duration::from_secs(60);
+const PREFER_VIEW_FALLBACK_TTL: Duration = Duration::from_secs(300);
 
 const BAD_UPOS_HOSTS: &[&str] = &[
     "upos-sz-mirrorhw.bilivideo.com",
@@ -75,6 +79,13 @@ impl std::fmt::Display for MediaStatusError {
 
 impl std::error::Error for MediaStatusError {}
 
+enum ApiFetchOutcome<T> {
+    Ok(T),
+    Http412(String),
+    WbiInvalid(eyre::Report),
+    Err(eyre::Report),
+}
+
 #[derive(Debug, Clone)]
 pub struct ProbedMediaUrls {
     pub primary_url: String,
@@ -88,6 +99,9 @@ pub struct BiliClient {
     pub media_client: RwLock<ClientWithMiddleware>,
     pub content_length_client: RwLock<ClientWithMiddleware>,
     pub wbi_keys_cache: Arc<tokio::sync::RwLock<Option<(String, String, Instant)>>>,
+    pub session_cookies: Arc<RwLock<BiliSessionCookies>>,
+    pub session_init_lock: Arc<tokio::sync::Mutex<()>>,
+    pub prefer_view_fallback_until: Arc<RwLock<Option<Instant>>>,
     pub api_sem: Arc<Semaphore>,
     pub danmaku_sem: Arc<Semaphore>,
 }
@@ -109,6 +123,9 @@ impl BiliClient {
             media_client,
             content_length_client,
             wbi_keys_cache: Arc::new(tokio::sync::RwLock::new(None)),
+            session_cookies: Arc::new(RwLock::new(BiliSessionCookies::new_local())),
+            session_init_lock: Arc::new(tokio::sync::Mutex::new(())),
+            prefer_view_fallback_until: Arc::new(RwLock::new(None)),
             api_sem: Arc::new(Semaphore::new(API_CONCURRENCY_LIMIT)),
             danmaku_sem: Arc::new(Semaphore::new(DANMAKU_SEG_CONCURRENCY)),
         }
@@ -121,6 +138,8 @@ impl BiliClient {
         *self.media_client.write() = media_client;
         let content_length_client = create_content_length_client(&self.app);
         *self.content_length_client.write() = content_length_client;
+        *self.session_cookies.write() = BiliSessionCookies::new_local();
+        *self.prefer_view_fallback_until.write() = None;
         if let Ok(mut cache) = self.wbi_keys_cache.try_write() {
             *cache = None;
         } else {
@@ -129,6 +148,154 @@ impl BiliClient {
                 *cache.write().await = None;
             });
         }
+    }
+
+    pub fn record_dede_user_id(&self, mid: i64) {
+        if mid > 0 {
+            self.session_cookies.write().dede_user_id = Some(mid);
+        }
+    }
+
+    /// 确保会话指纹 Cookie（buvid3/buvid4/bili_ticket）已就绪；调用前切勿持有 `api_sem`。
+    pub async fn ensure_session_cookies(&self) {
+        {
+            let cookies = self.session_cookies.read();
+            if cookies.is_fresh() || !cookies.can_attempt_refresh(SESSION_INIT_COOLDOWN) {
+                return;
+            }
+        }
+        let _guard = self.session_init_lock.lock().await;
+        {
+            let cookies = self.session_cookies.read();
+            if cookies.is_fresh() || !cookies.can_attempt_refresh(SESSION_INIT_COOLDOWN) {
+                return;
+            }
+        }
+        self.refresh_session_cookies_locked(false).await;
+    }
+
+    /// 遇 412 风控时尝试刷新设备指纹 Cookie（受 60 秒冷却节流）；调用前切勿持有 `api_sem`。
+    pub async fn force_refresh_session_cookies(&self) -> bool {
+        if !self
+            .session_cookies
+            .read()
+            .can_attempt_refresh(SESSION_FORCE_REFRESH_COOLDOWN)
+        {
+            return false;
+        }
+        let _guard = self.session_init_lock.lock().await;
+        if !self
+            .session_cookies
+            .read()
+            .can_attempt_refresh(SESSION_FORCE_REFRESH_COOLDOWN)
+        {
+            return false;
+        }
+        self.refresh_session_cookies_locked(true).await
+    }
+
+    async fn refresh_session_cookies_locked(&self, force: bool) -> bool {
+        {
+            let mut cookies = self.session_cookies.write();
+            cookies.last_refresh_attempt = Some(Instant::now());
+            if force {
+                cookies.regenerate_b_lsid();
+            }
+        }
+
+        let client = self.api_client.read().clone();
+        let mut updated = false;
+
+        // 1. 拉取 buvid3 / buvid4
+        match client
+            .get("https://api.bilibili.com/x/frontend/finger/spi")
+            .send()
+            .await
+        {
+            Ok(resp) if resp.status() == StatusCode::OK => {
+                if let Ok(body) = resp.text().await
+                    && let Ok(bili_resp) = serde_json::from_str::<BiliResp>(&body)
+                    && bili_resp.code == 0
+                    && let Some(data) = bili_resp.data
+                {
+                    let b3 = data
+                        .get("b_3")
+                        .and_then(|v| v.as_str())
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string);
+                    let b4 = data
+                        .get("b_4")
+                        .and_then(|v| v.as_str())
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string);
+                    let mut cookies = self.session_cookies.write();
+                    if let Some(val) = b3 {
+                        cookies.buvid3 = Some(val);
+                        updated = true;
+                    }
+                    if let Some(val) = b4 {
+                        cookies.buvid4 = Some(val);
+                    }
+                }
+            }
+            Ok(resp) => {
+                tracing::warn!(status = %resp.status(), "获取 buvid 指纹失败");
+            }
+            Err(err) => {
+                tracing::warn!(err = %err, "请求 buvid 指纹接口失败");
+            }
+        }
+
+        // 2. 生成 bili_ticket
+        let ts = current_unix_secs();
+        let hexsign = hmac_sha256_hex(b"XgwSnGZ1p", format!("ts{ts}").as_bytes());
+        let ticket_params = [
+            ("key_id", "ec02".to_string()),
+            ("hexsign", hexsign),
+            ("context[ts]", ts.to_string()),
+            ("csrf", String::new()),
+        ];
+        match client
+            .post("https://api.bilibili.com/bapis/bilibili.api.ticket.v1.Ticket/GenWebTicket")
+            .query(&ticket_params)
+            .send()
+            .await
+        {
+            Ok(resp) if resp.status() == StatusCode::OK => {
+                if let Ok(body) = resp.text().await
+                    && let Ok(bili_resp) = serde_json::from_str::<BiliResp>(&body)
+                    && bili_resp.code == 0
+                    && let Some(data) = bili_resp.data
+                    && let Some(ticket) = data
+                        .get("ticket")
+                        .and_then(|v| v.as_str())
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                {
+                    let created_at = data.get("created_at").and_then(serde_json::Value::as_u64);
+                    let ttl = data.get("ttl").and_then(serde_json::Value::as_u64);
+                    let expires = match (created_at, ttl) {
+                        (Some(c), Some(t)) => c.saturating_add(t),
+                        _ => ts.saturating_add(3 * 24 * 3600),
+                    };
+                    let mut cookies = self.session_cookies.write();
+                    cookies.bili_ticket = Some(ticket);
+                    cookies.bili_ticket_expires = Some(expires);
+                    updated = true;
+                }
+            }
+            Ok(resp) => {
+                tracing::warn!(status = %resp.status(), "获取 bili_ticket 失败");
+            }
+            Err(err) => {
+                tracing::warn!(err = %err, "请求 GenWebTicket 接口失败");
+            }
+        }
+
+        if updated {
+            self.session_cookies.write().fetched_at = Some(Instant::now());
+        }
+        updated
     }
 
     #[instrument(level = "error", skip_all)]
@@ -143,7 +310,7 @@ impl BiliClient {
         let status = http_resp.status();
         let body = http_resp.text().await?;
         if status != StatusCode::OK {
-            return Err(eyre!("预料之外的状态码({status}): {body}"));
+            return Err(summarize_unexpected_status(status, &body));
         }
         // 尝试将body解析为BiliResp
         let bili_resp: BiliResp =
@@ -187,7 +354,7 @@ impl BiliClient {
             .find_map(|(key, value)| (key.trim() == "SESSDATA").then(|| value.to_owned()));
         let body = http_resp.text().await?;
         if status != StatusCode::OK {
-            return Err(eyre!("预料之外的状态码({status}): {body}"));
+            return Err(summarize_unexpected_status(status, &body));
         }
         // 尝试将body解析为BiliResp
         let bili_resp: BiliResp =
@@ -215,18 +382,23 @@ impl BiliClient {
 
     #[instrument(level = "error", skip_all)]
     pub async fn get_user_info(&self, sessdata: &str) -> eyre::Result<UserInfo> {
+        self.ensure_session_cookies().await;
+        let cookie = self
+            .session_cookies
+            .read()
+            .build_cookie_string(&encode_sessdata(sessdata));
         // 发送获取用户信息的请求
         let request = self
             .api_client
             .read()
             .get("https://api.bilibili.com/x/web-interface/nav")
-            .header("cookie", format!("SESSDATA={}", encode_sessdata(sessdata)));
+            .header("cookie", cookie);
         let http_resp = request.send().await?;
         // 检查http响应状态码
         let status = http_resp.status();
         let body = http_resp.text().await?;
         if status != StatusCode::OK {
-            return Err(eyre!("预料之外的状态码({status}): {body}"));
+            return Err(summarize_unexpected_status(status, &body));
         }
         // 尝试将body解析为BiliResp
         let bili_resp: BiliResp =
@@ -245,58 +417,243 @@ impl BiliClient {
         let data_str = data.to_string();
         let user_info: UserInfo = serde_json::from_str(&data_str)
             .wrap_err(format!("将data解析为UserInfo失败: {data_str}"))?;
+        self.record_dede_user_id(user_info.mid);
 
         Ok(user_info)
+    }
+
+    async fn fetch_bili_data<T: serde::de::DeserializeOwned>(
+        &self,
+        url: &str,
+        params: &[(&str, String)],
+        ua_override: Option<&str>,
+        wrap_name: &str,
+    ) -> ApiFetchOutcome<T> {
+        let client = self.api_client.read().clone();
+        let cookie = self.get_cookie();
+        let Ok(_permit) = self.api_sem.acquire().await else {
+            return ApiFetchOutcome::Err(eyre!("API 信号量已关闭"));
+        };
+        let mut request = client.get(url).query(params).header("cookie", cookie);
+        if let Some(ua) = ua_override {
+            request = request.header("user-agent", ua);
+        }
+        let http_resp = match request.send().await {
+            Ok(resp) => resp,
+            Err(err) => return ApiFetchOutcome::Err(err.into()),
+        };
+        let status = http_resp.status();
+        let body = match http_resp.text().await {
+            Ok(text) => text,
+            Err(err) => return ApiFetchOutcome::Err(err.into()),
+        };
+        if status == StatusCode::PRECONDITION_FAILED {
+            return ApiFetchOutcome::Http412(body);
+        }
+        if status != StatusCode::OK {
+            return ApiFetchOutcome::Err(summarize_unexpected_status(status, &body));
+        }
+        let bili_resp: BiliResp = match serde_json::from_str(&body)
+            .wrap_err(format!("将body解析为BiliResp失败: {body}"))
+        {
+            Ok(resp) => resp,
+            Err(err) => return ApiFetchOutcome::Err(err),
+        };
+        if matches!(bili_resp.code, -352 | -403) {
+            return ApiFetchOutcome::WbiInvalid(eyre!("预料之外的code: {bili_resp:?}"));
+        }
+        if bili_resp.code != 0 {
+            return ApiFetchOutcome::Err(eyre!("预料之外的code: {bili_resp:?}"));
+        }
+        let Some(data) = bili_resp.data else {
+            return ApiFetchOutcome::Err(eyre!("BiliResp中不存在data字段: {bili_resp:?}"));
+        };
+        let data_str = data.to_string();
+        match serde_json::from_str::<T>(&data_str)
+            .wrap_err(format!("将data解析为{wrap_name}失败: {data_str}"))
+        {
+            Ok(val) => ApiFetchOutcome::Ok(val),
+            Err(err) => ApiFetchOutcome::Err(err),
+        }
+    }
+
+    async fn fetch_normal_info_wbi(
+        &self,
+        base_params: &[(&str, String)],
+    ) -> ApiFetchOutcome<NormalInfo> {
+        let mut params = base_params.to_vec();
+        self.try_wbi(&mut params).await;
+        match self
+            .fetch_bili_data::<NormalInfo>(
+                "https://api.bilibili.com/x/web-interface/wbi/view",
+                &params,
+                None,
+                "NormalInfo",
+            )
+            .await
+        {
+            ApiFetchOutcome::WbiInvalid(_) => {
+                self.invalidate_wbi_keys_cache().await;
+                let mut retry_params = base_params.to_vec();
+                self.try_wbi(&mut retry_params).await;
+                self.fetch_bili_data::<NormalInfo>(
+                    "https://api.bilibili.com/x/web-interface/wbi/view",
+                    &retry_params,
+                    None,
+                    "NormalInfo",
+                )
+                .await
+            }
+            other => other,
+        }
+    }
+
+    async fn fetch_normal_info_legacy(
+        &self,
+        base_params: &[(&str, String)],
+    ) -> ApiFetchOutcome<NormalInfo> {
+        self.fetch_bili_data::<NormalInfo>(
+            "https://api.bilibili.com/x/web-interface/view",
+            base_params,
+            Some(FALLBACK_USER_AGENT),
+            "NormalInfo",
+        )
+        .await
+    }
+
+    async fn fetch_wbi_with_legacy_fallback<T: serde::de::DeserializeOwned>(
+        &self,
+        wbi_url: &str,
+        legacy_url: &str,
+        base_params: &[(&str, String)],
+        include_dm_params: bool,
+        wrap_name: &str,
+    ) -> eyre::Result<T> {
+        let mut params = base_params.to_vec();
+        if include_dm_params {
+            append_wbi_dm_params(&mut params, true);
+        }
+        self.try_wbi(&mut params).await;
+
+        match self
+            .fetch_bili_data::<T>(wbi_url, &params, None, wrap_name)
+            .await
+        {
+            ApiFetchOutcome::Ok(val) => Ok(val),
+            ApiFetchOutcome::WbiInvalid(_) => {
+                self.invalidate_wbi_keys_cache().await;
+                let mut retry_params = base_params.to_vec();
+                if include_dm_params {
+                    append_wbi_dm_params(&mut retry_params, true);
+                }
+                self.try_wbi(&mut retry_params).await;
+                match self
+                    .fetch_bili_data::<T>(wbi_url, &retry_params, None, wrap_name)
+                    .await
+                {
+                    ApiFetchOutcome::Ok(val) => Ok(val),
+                    ApiFetchOutcome::Http412(body) => Err(summarize_unexpected_status(
+                        StatusCode::PRECONDITION_FAILED,
+                        &body,
+                    )),
+                    ApiFetchOutcome::WbiInvalid(err) | ApiFetchOutcome::Err(err) => Err(err),
+                }
+            }
+            ApiFetchOutcome::Http412(body) => {
+                tracing::warn!(url = wbi_url, "WBI 接口返回 412，尝试刷新指纹并降级旧接口");
+                self.force_refresh_session_cookies().await;
+                match self
+                    .fetch_bili_data::<T>(
+                        legacy_url,
+                        base_params,
+                        Some(FALLBACK_USER_AGENT),
+                        wrap_name,
+                    )
+                    .await
+                {
+                    ApiFetchOutcome::Ok(val) => Ok(val),
+                    ApiFetchOutcome::Http412(fallback_body) => {
+                        tracing::debug!(
+                            body_preview = truncate_utf8(&body, 300),
+                            "原 WBI 接口 412 响应"
+                        );
+                        Err(summarize_unexpected_status(
+                            StatusCode::PRECONDITION_FAILED,
+                            &fallback_body,
+                        ))
+                    }
+                    ApiFetchOutcome::WbiInvalid(err) | ApiFetchOutcome::Err(err) => Err(err),
+                }
+            }
+            ApiFetchOutcome::Err(err) => Err(err),
+        }
     }
 
     #[instrument(level = "error", skip_all, fields(bvid = params.get_bvid(), aid = params.get_aid()))]
     pub async fn get_normal_info(&self, params: GetNormalInfoParams) -> eyre::Result<NormalInfo> {
         use GetNormalInfoParams::{Aid, Bvid};
-        let mut params: Vec<(&str, String)> = match params {
+        self.ensure_session_cookies().await;
+        let base_params: Vec<(&str, String)> = match params {
             Bvid(bvid) => vec![("bvid", bvid)],
-            Aid(aid) => vec![("aid", aid.to_string())],
+            Aid(aid) => {
+                if let Some(bvid) = crate::bili_cookies::aid_to_bvid(aid) {
+                    vec![("bvid", bvid)]
+                } else {
+                    vec![("aid", aid.to_string())]
+                }
+            }
         };
-        self.try_wbi(&mut params).await;
-        let _permit = self.api_sem.acquire().await?;
-        // 发送获取普通视频信息的请求（使用 wbi/view 接口避免老接口对 Chrome UA 返回 412）
-        let request = self
-            .api_client
-            .read()
-            .get("https://api.bilibili.com/x/web-interface/wbi/view")
-            .query(&params)
-            .header("cookie", self.get_cookie());
-        let http_resp = request.send().await?;
-        // 检查http响应状态码
-        let status = http_resp.status();
-        let body = http_resp.text().await?;
-        if status == StatusCode::PRECONDITION_FAILED {
-            self.invalidate_wbi_keys_cache().await;
-            return Err(eyre!("预料之外的状态码({status}): {body}"));
-        }
-        if status != StatusCode::OK {
-            return Err(eyre!("预料之外的状态码({status}): {body}"));
-        }
-        // 尝试将body解析为BiliResp
-        let bili_resp: BiliResp =
-            serde_json::from_str(&body).wrap_err(format!("将body解析为BiliResp失败: {body}"))?;
-        // 检查BiliResp的code字段
-        if matches!(bili_resp.code, -352 | -403) {
-            self.invalidate_wbi_keys_cache().await;
-            return Err(eyre!("预料之外的code: {bili_resp:?}"));
-        }
-        if bili_resp.code != 0 {
-            return Err(eyre!("预料之外的code: {bili_resp:?}"));
-        }
-        // 检查BiliResp的data是否存在
-        let Some(data) = bili_resp.data else {
-            return Err(eyre!("BiliResp中不存在data字段: {bili_resp:?}"));
-        };
-        // 尝试将data解析为NormalInfo
-        let data_str = data.to_string();
-        let normal_info: NormalInfo = serde_json::from_str(&data_str)
-            .wrap_err(format!("将data解析为NormalInfo失败: {data_str}"))?;
 
-        Ok(normal_info)
+        let prefer_fallback = self
+            .prefer_view_fallback_until
+            .read()
+            .is_some_and(|until| Instant::now() < until);
+
+        if prefer_fallback {
+            match self.fetch_normal_info_legacy(&base_params).await {
+                ApiFetchOutcome::Ok(info) => return Ok(info),
+                ApiFetchOutcome::Http412(_) => {
+                    *self.prefer_view_fallback_until.write() = None;
+                    self.force_refresh_session_cookies().await;
+                    return match self.fetch_normal_info_wbi(&base_params).await {
+                        ApiFetchOutcome::Ok(info) => Ok(info),
+                        ApiFetchOutcome::Http412(body) => Err(summarize_unexpected_status(
+                            StatusCode::PRECONDITION_FAILED,
+                            &body,
+                        )),
+                        ApiFetchOutcome::WbiInvalid(err) | ApiFetchOutcome::Err(err) => Err(err),
+                    };
+                }
+                ApiFetchOutcome::WbiInvalid(err) | ApiFetchOutcome::Err(err) => return Err(err),
+            }
+        }
+
+        match self.fetch_normal_info_wbi(&base_params).await {
+            ApiFetchOutcome::Ok(info) => Ok(info),
+            ApiFetchOutcome::Http412(body) => {
+                tracing::warn!("wbi/view 返回 412，尝试刷新指纹并降级到 view 接口");
+                self.force_refresh_session_cookies().await;
+                match self.fetch_normal_info_legacy(&base_params).await {
+                    ApiFetchOutcome::Ok(info) => {
+                        *self.prefer_view_fallback_until.write() =
+                            Some(Instant::now() + PREFER_VIEW_FALLBACK_TTL);
+                        Ok(info)
+                    }
+                    ApiFetchOutcome::Http412(fallback_body) => {
+                        tracing::debug!(
+                            body_preview = truncate_utf8(&body, 300),
+                            "原 wbi/view 412 响应"
+                        );
+                        Err(summarize_unexpected_status(
+                            StatusCode::PRECONDITION_FAILED,
+                            &fallback_body,
+                        ))
+                    }
+                    ApiFetchOutcome::WbiInvalid(err) | ApiFetchOutcome::Err(err) => Err(err),
+                }
+            }
+            ApiFetchOutcome::WbiInvalid(err) | ApiFetchOutcome::Err(err) => Err(err),
+        }
     }
 
     #[instrument(level = "error", skip_all, fields(ep_id = params.get_ep_id(), season_id = params.get_season_id()))]
@@ -305,6 +662,7 @@ impl BiliClient {
         params: GetBangumiInfoParams,
     ) -> eyre::Result<BangumiInfo> {
         use GetBangumiInfoParams::{EpId, SeasonId};
+        self.ensure_session_cookies().await;
         let params = match params {
             EpId(ep_id) => json!({"ep_id": ep_id}),
             SeasonId(season_id) => json!({"season_id": season_id}),
@@ -322,7 +680,7 @@ impl BiliClient {
         let status = http_resp.status();
         let body = http_resp.text().await?;
         if status != StatusCode::OK {
-            return Err(eyre!("预料之外的状态码({status}): {body}"));
+            return Err(summarize_unexpected_status(status, &body));
         }
         // 尝试将body解析为BiliResp
         let bili_resp: BiliResp =
@@ -346,6 +704,7 @@ impl BiliClient {
     #[instrument(level = "error", skip_all, fields(ep_id = params.get_ep_id(), season_id = params.get_season_id()))]
     pub async fn get_cheese_info(&self, params: GetCheeseInfoParams) -> eyre::Result<CheeseInfo> {
         use GetCheeseInfoParams::{EpId, SeasonId};
+        self.ensure_session_cookies().await;
         let params = match params {
             EpId(ep_id) => json!({"ep_id": ep_id}),
             SeasonId(season_id) => json!({"season_id": season_id}),
@@ -363,7 +722,7 @@ impl BiliClient {
         let status = http_resp.status();
         let body = http_resp.text().await?;
         if status != StatusCode::OK {
-            return Err(eyre!("预料之外的状态码({status}): {body}"));
+            return Err(summarize_unexpected_status(status, &body));
         }
         // 尝试将body解析为BiliResp
         let bili_resp: BiliResp =
@@ -389,30 +748,21 @@ impl BiliClient {
         &self,
         params: GetUserVideoInfoParams,
     ) -> eyre::Result<UserVideoInfo> {
-        const DM_IMG_INTER: &str = r#"{"ds":[],"wh":[0,0,0],"of":[0,0,0]}"#;
-
-        fn random_base64() -> String {
-            let random_bytes: Vec<u8> = (0..48).map(|_| rand::random_range(32..=127)).collect();
-
-            general_purpose::STANDARD.encode(&random_bytes)
-        }
-
-        let mut dm_img_str = random_base64();
-        dm_img_str.truncate(dm_img_str.len() - 2);
-
-        let mut dm_cover_img_str = random_base64();
-        dm_cover_img_str.truncate(dm_cover_img_str.len() - 2);
-
+        self.ensure_session_cookies().await;
         let mut params: Vec<(&str, String)> = vec![
             ("pn", params.pn.to_string()),
             ("ps", "42".to_string()),
             ("mid", params.mid.to_string()),
-            ("dm_img_list", "[]".to_string()),
-            ("dm_img_str", dm_img_str),
-            ("dm_cover_img_str", dm_cover_img_str),
-            ("dm_img_inter", DM_IMG_INTER.to_string()),
         ];
+        append_wbi_dm_params(&mut params, false);
         self.wbi(&mut params).await?;
+        let cookie = self.get_cookie();
+        let cookie_header = if cookie.contains("DedeUserID=") {
+            cookie
+        } else {
+            // 不带DedeUserID会随机触发412错误
+            format!("DedeUserID=1; {cookie}")
+        };
         let _permit = self.api_sem.acquire().await?;
 
         let request = self
@@ -420,18 +770,13 @@ impl BiliClient {
             .read()
             .get("https://api.bilibili.com/x/space/wbi/arc/search")
             .query(&params)
-            // 不带DedeUserID会随机触发412错误
-            .header("cookie", format!("DedeUserID=1; {}", self.get_cookie()));
+            .header("cookie", cookie_header);
         let http_resp = request.send().await?;
         // 检查http响应状态码
         let status = http_resp.status();
         let body = http_resp.text().await?;
-        if status == StatusCode::PRECONDITION_FAILED {
-            self.invalidate_wbi_keys_cache().await;
-            return Err(eyre!("预料之外的状态码({status}): {body}"));
-        }
         if status != StatusCode::OK {
-            return Err(eyre!("预料之外的状态码({status}): {body}"));
+            return Err(summarize_unexpected_status(status, &body));
         }
         // 尝试将body解析为BiliResp
         let bili_resp: BiliResp =
@@ -458,54 +803,22 @@ impl BiliClient {
 
     #[instrument(level = "error", skip_all, fields(bvid = bvid, cid = cid))]
     pub async fn get_normal_url(&self, bvid: &str, cid: i64) -> eyre::Result<NormalMediaUrl> {
-        let mut params: Vec<(&str, String)> = vec![
+        self.ensure_session_cookies().await;
+        let base_params: Vec<(&str, String)> = vec![
             ("bvid", bvid.to_string()),
             ("cid", cid.to_string()),
             ("qn", "127".to_string()),
             ("fnval", "4048".to_string()),
             ("fourk", "1".to_string()),
         ];
-        self.try_wbi(&mut params).await;
-        let _permit = self.api_sem.acquire().await?;
-        // 发送获取普通url的请求
-        let request = self
-            .api_client
-            .read()
-            .get("https://api.bilibili.com/x/player/wbi/playurl")
-            .query(&params)
-            .header("cookie", self.get_cookie());
-        let http_resp = request.send().await?;
-        // 检查http响应状态码
-        let status = http_resp.status();
-        let body = http_resp.text().await?;
-        if status == StatusCode::PRECONDITION_FAILED {
-            self.invalidate_wbi_keys_cache().await;
-            return Err(eyre!("预料之外的状态码({status}): {body}"));
-        }
-        if status != StatusCode::OK {
-            return Err(eyre!("预料之外的状态码({status}): {body}"));
-        }
-        // 尝试将body解析为BiliResp
-        let bili_resp: BiliResp =
-            serde_json::from_str(&body).wrap_err(format!("将body解析为BiliResp失败: {body}"))?;
-        // 检查BiliResp的code字段
-        if matches!(bili_resp.code, -352 | -403) {
-            self.invalidate_wbi_keys_cache().await;
-            return Err(eyre!("预料之外的code: {bili_resp:?}"));
-        }
-        if bili_resp.code != 0 {
-            return Err(eyre!("预料之外的code: {bili_resp:?}"));
-        }
-        // 检查BiliResp的data是否存在
-        let Some(data) = bili_resp.data else {
-            return Err(eyre!("BiliResp中不存在data字段: {bili_resp:?}"));
-        };
-        // 尝试将data解析为NormalMediaUrl
-        let data_str = data.to_string();
-        let media_url: NormalMediaUrl = serde_json::from_str(&data_str)
-            .wrap_err(format!("将data解析为NormalMediaUrl失败: {data_str}"))?;
-
-        Ok(media_url)
+        self.fetch_wbi_with_legacy_fallback(
+            "https://api.bilibili.com/x/player/wbi/playurl",
+            "https://api.bilibili.com/x/player/playurl",
+            &base_params,
+            true,
+            "NormalMediaUrl",
+        )
+        .await
     }
 
     #[instrument(level = "error", skip_all, fields(cid = cid))]
@@ -520,6 +833,7 @@ impl BiliClient {
 
     #[instrument(level = "error", skip_all, fields(cid = cid))]
     async fn get_bangumi_url_v1(&self, cid: i64) -> eyre::Result<BangumiMediaUrl> {
+        self.ensure_session_cookies().await;
         let params = json!({
             "cid": cid,
             "qn": 127,
@@ -540,7 +854,7 @@ impl BiliClient {
         let status = http_resp.status();
         let body = http_resp.text().await?;
         if status != StatusCode::OK {
-            return Err(eyre!("预料之外的状态码({status}): {body}"));
+            return Err(summarize_unexpected_status(status, &body));
         }
         // 尝试将body解析为BiliResp
         let bili_resp: BiliResp =
@@ -565,6 +879,7 @@ impl BiliClient {
 
     #[instrument(level = "error", skip_all, fields(cid = cid))]
     async fn get_bangumi_url_v2(&self, cid: i64) -> eyre::Result<BangumiMediaUrlV2> {
+        self.ensure_session_cookies().await;
         let params = json!({
             "cid": cid,
             "qn": 127,
@@ -586,7 +901,7 @@ impl BiliClient {
         let status = http_resp.status();
         let body = http_resp.text().await?;
         if status != StatusCode::OK {
-            return Err(eyre!("预料之外的状态码({status}): {body}"));
+            return Err(summarize_unexpected_status(status, &body));
         }
         // 尝试将body解析为BiliResp
         let bili_resp: BiliResp =
@@ -611,6 +926,7 @@ impl BiliClient {
 
     #[instrument(level = "error", skip_all, fields(ep_id = ep_id))]
     pub async fn get_cheese_url(&self, ep_id: i64) -> eyre::Result<CheeseMediaUrl> {
+        self.ensure_session_cookies().await;
         let params = json!({
             "ep_id": ep_id,
             "qn": 127,
@@ -631,7 +947,7 @@ impl BiliClient {
         let status = http_resp.status();
         let body = http_resp.text().await?;
         if status != StatusCode::OK {
-            return Err(eyre!("预料之外的状态码({status}): {body}"));
+            return Err(summarize_unexpected_status(status, &body));
         }
         // 尝试将body解析为BiliResp
         let bili_resp: BiliResp =
@@ -656,53 +972,22 @@ impl BiliClient {
 
     #[instrument(level = "error", skip_all, fields(aid = aid, cid = cid))]
     pub async fn get_player_info(&self, aid: i64, cid: i64) -> eyre::Result<PlayerInfo> {
-        let mut params: Vec<(&str, String)> =
+        self.ensure_session_cookies().await;
+        let base_params: Vec<(&str, String)> =
             vec![("aid", aid.to_string()), ("cid", cid.to_string())];
-        self.try_wbi(&mut params).await;
-        let _permit = self.api_sem.acquire().await?;
-        // 发送获取播放器信息的请求
-        let request = self
-            .api_client
-            .read()
-            .get("https://api.bilibili.com/x/player/wbi/v2")
-            .query(&params)
-            .header("cookie", self.get_cookie());
-        let http_resp = request.send().await?;
-        // 检查http响应状态码
-        let status = http_resp.status();
-        let body = http_resp.text().await?;
-        if status == StatusCode::PRECONDITION_FAILED {
-            self.invalidate_wbi_keys_cache().await;
-            return Err(eyre!("预料之外的状态码({status}): {body}"));
-        }
-        if status != StatusCode::OK {
-            return Err(eyre!("预料之外的状态码({status}): {body}"));
-        }
-        // 尝试将body解析为BiliResp
-        let bili_resp: BiliResp =
-            serde_json::from_str(&body).wrap_err(format!("将body解析为BiliResp失败: {body}"))?;
-        // 检查BiliResp的code字段
-        if matches!(bili_resp.code, -352 | -403) {
-            self.invalidate_wbi_keys_cache().await;
-            return Err(eyre!("预料之外的code: {bili_resp:?}"));
-        }
-        if bili_resp.code != 0 {
-            return Err(eyre!("预料之外的code: {bili_resp:?}"));
-        }
-        // 检查BiliResp的data是否存在
-        let Some(data) = bili_resp.data else {
-            return Err(eyre!("BiliResp中不存在data字段: {bili_resp:?}"));
-        };
-        // 尝试将data解析为PlayerInfo
-        let data_str = data.to_string();
-        let player_info: PlayerInfo = serde_json::from_str(&data_str)
-            .wrap_err(format!("将data解析为PlayerInfo失败: {data_str}"))?;
-
-        Ok(player_info)
+        self.fetch_wbi_with_legacy_fallback(
+            "https://api.bilibili.com/x/player/wbi/v2",
+            "https://api.bilibili.com/x/player/v2",
+            &base_params,
+            true,
+            "PlayerInfo",
+        )
+        .await
     }
 
     #[instrument(level = "error", skip_all)]
     pub async fn get_fav_folders(&self, uid: i64) -> eyre::Result<FavFolders> {
+        self.ensure_session_cookies().await;
         let params = json!({"up_mid": uid});
         // 发送获取收藏夹信息的请求
         let _permit = self.api_sem.acquire().await?;
@@ -717,7 +1002,7 @@ impl BiliClient {
         let status = http_resp.status();
         let body = http_resp.text().await?;
         if status != StatusCode::OK {
-            return Err(eyre!("预料之外的状态码({status}): {body}"));
+            return Err(summarize_unexpected_status(status, &body));
         }
         // 尝试将body解析为BiliResp
         let bili_resp: BiliResp =
@@ -740,6 +1025,7 @@ impl BiliClient {
 
     #[instrument(level = "error", skip_all)]
     pub async fn get_fav_info(&self, params: GetFavInfoParams) -> eyre::Result<FavInfo> {
+        self.ensure_session_cookies().await;
         let params = json!({
             "media_id": params.media_list_id,
             "pn": params.pn,
@@ -759,7 +1045,7 @@ impl BiliClient {
         let status = http_resp.status();
         let body = http_resp.text().await?;
         if status != StatusCode::OK {
-            return Err(eyre!("预料之外的状态码({status}): {body}"));
+            return Err(summarize_unexpected_status(status, &body));
         }
         // 尝试将body解析为BiliResp
         let bili_resp: BiliResp =
@@ -782,6 +1068,7 @@ impl BiliClient {
 
     #[instrument(level = "error", skip_all)]
     pub async fn get_watch_later_info(&self, page: i32) -> eyre::Result<WatchLaterInfo> {
+        self.ensure_session_cookies().await;
         // 发送获取稍后观看信息的请求
         let params = json!({"ps": 20, "pn": page});
         let _permit = self.api_sem.acquire().await?;
@@ -796,7 +1083,7 @@ impl BiliClient {
         let status = http_resp.status();
         let body = http_resp.text().await?;
         if status != StatusCode::OK {
-            return Err(eyre!("预料之外的状态码({status}): {body}"));
+            return Err(summarize_unexpected_status(status, &body));
         }
         // 尝试将body解析为BiliResp
         let bili_resp: BiliResp =
@@ -822,6 +1109,7 @@ impl BiliClient {
         &self,
         params: GetBangumiFollowInfoParams,
     ) -> eyre::Result<BangumiFollowInfo> {
+        self.ensure_session_cookies().await;
         // 发送获取番剧追踪信息的请求
         let params = json!({
             "vmid": params.vmid,
@@ -842,7 +1130,7 @@ impl BiliClient {
         let status = http_resp.status();
         let body = http_resp.text().await?;
         if status != StatusCode::OK {
-            return Err(eyre!("预料之外的状态码({status}): {body}"));
+            return Err(summarize_unexpected_status(status, &body));
         }
         // 尝试将body解析为BiliResp
         let bili_resp: BiliResp =
@@ -868,6 +1156,7 @@ impl BiliClient {
         &self,
         params: GetHistoryInfoParams,
     ) -> eyre::Result<HistoryInfo> {
+        self.ensure_session_cookies().await;
         let device_type: i64 = params.device_type.into();
         let params = json!({
             "pn": params.pn,
@@ -891,7 +1180,7 @@ impl BiliClient {
         let status = http_resp.status();
         let body = http_resp.text().await?;
         if status != StatusCode::OK {
-            return Err(eyre!("预料之外的状态码({status}): {body}"));
+            return Err(summarize_unexpected_status(status, &body));
         }
         // 尝试将body解析为BiliResp
         let bili_resp: BiliResp =
@@ -1078,6 +1367,7 @@ impl BiliClient {
         cid: i64,
         duration: u64,
     ) -> eyre::Result<Vec<DmSegMobileReply>> {
+        self.ensure_session_cookies().await;
         let client = self.api_client.read().clone();
         // 以6分钟为单位分段
         let segment_count = duration.div_ceil(360).max(1);
@@ -1109,7 +1399,7 @@ impl BiliClient {
                 let status = http_resp.status();
                 if status != StatusCode::OK {
                     let body = http_resp.text().await?;
-                    return Err(eyre!("预料之外的状态码({status}): {body}"));
+                    return Err(summarize_unexpected_status(status, &body));
                 }
                 let body = http_resp.bytes().await?;
                 let reply =
@@ -1142,7 +1432,7 @@ impl BiliClient {
         let status = http_resp.status();
         let body = http_resp.text().await?;
         if status != StatusCode::OK {
-            return Err(eyre!("预料之外的状态码({status}): {body}"));
+            return Err(summarize_unexpected_status(status, &body));
         }
         // 尝试将body解析为Subtitle
         let subtitle: Subtitle =
@@ -1160,7 +1450,7 @@ impl BiliClient {
         let status = http_resp.status();
         if status != StatusCode::OK {
             let body = http_resp.text().await?;
-            return Err(eyre!("预料之外的状态码({status}): {body}"));
+            return Err(summarize_unexpected_status(status, &body));
         }
 
         let ext = http_resp
@@ -1183,6 +1473,7 @@ impl BiliClient {
 
     #[instrument(level = "error", skip_all, fields(aid = aid))]
     pub async fn get_tags(&self, aid: i64) -> eyre::Result<Tags> {
+        self.ensure_session_cookies().await;
         // 发送获取普通视频标签的请求
         let params = json!({"aid": aid});
         let _permit = self.api_sem.acquire().await?;
@@ -1197,7 +1488,7 @@ impl BiliClient {
         let status = http_resp.status();
         let body = http_resp.text().await?;
         if status != StatusCode::OK {
-            return Err(eyre!("预料之外的状态码({status}): {body}"));
+            return Err(summarize_unexpected_status(status, &body));
         }
         // 尝试将body解析为BiliResp
         let bili_resp: BiliResp =
@@ -1245,7 +1536,7 @@ impl BiliClient {
         if status == StatusCode::NOT_FOUND {
             return Ok(SkipSegments(Vec::new()));
         } else if status != StatusCode::OK {
-            return Err(eyre!("预料之外的状态码({status}): {body}"));
+            return Err(summarize_unexpected_status(status, &body));
         }
         // 尝试将body解析为SkipSegments
         let skip_segments: SkipSegments = serde_json::from_str(&body)
@@ -1256,23 +1547,68 @@ impl BiliClient {
 
     pub fn get_cookie(&self) -> String {
         let sessdata = self.app.get_config().read().sessdata.clone();
-        format!("SESSDATA={}", encode_sessdata(&sessdata))
+        let encoded = encode_sessdata(&sessdata);
+        self.session_cookies.read().build_cookie_string(&encoded)
     }
 }
 
-struct BiliApiRetryableStrategy;
+fn append_wbi_dm_params(params: &mut Vec<(&str, String)>, include_web_location: bool) {
+    fn random_base64() -> String {
+        let random_bytes: Vec<u8> = (0..48).map(|_| rand::random_range(32..=127)).collect();
+        general_purpose::STANDARD.encode(&random_bytes)
+    }
 
-impl RetryableStrategy for BiliApiRetryableStrategy {
-    fn handle(
-        &self,
-        res: &Result<reqwest::Response, reqwest_middleware::Error>,
-    ) -> Option<Retryable> {
-        match res {
-            Ok(resp) if resp.status() == StatusCode::PRECONDITION_FAILED => {
-                Some(Retryable::Transient)
-            }
-            _ => DefaultRetryableStrategy.handle(res),
-        }
+    let mut dm_img_str = random_base64();
+    dm_img_str.truncate(dm_img_str.len().saturating_sub(2));
+
+    let mut dm_cover_img_str = random_base64();
+    dm_cover_img_str.truncate(dm_cover_img_str.len().saturating_sub(2));
+
+    if include_web_location {
+        params.push(("web_location", "1315873".to_string()));
+    }
+    params.push(("dm_img_list", "[]".to_string()));
+    params.push(("dm_img_str", dm_img_str));
+    params.push(("dm_cover_img_str", dm_cover_img_str));
+    params.push(("dm_img_inter", DM_IMG_INTER.to_string()));
+}
+
+fn is_html_body(body: &str) -> bool {
+    let bytes = body.trim_start().as_bytes();
+    bytes.get(..5).is_some_and(|prefix| {
+        prefix.eq_ignore_ascii_case(b"<!doc") || prefix.eq_ignore_ascii_case(b"<html")
+    })
+}
+
+fn truncate_utf8(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
+}
+
+pub(crate) fn summarize_unexpected_status(status: StatusCode, body: &str) -> eyre::Report {
+    if status == StatusCode::PRECONDITION_FAILED {
+        tracing::debug!(
+            body_preview = truncate_utf8(body, 300),
+            "B站接口返回 412 响应正文"
+        );
+        return eyre!(
+            "触发B站风控限制(412 Precondition Failed)：请求过于频繁或当前网络/代理IP受限，请稍等片刻或关闭代理后重试"
+        );
+    }
+    if is_html_body(body) {
+        return eyre!("预料之外的状态码({status}): 服务端返回了 HTML 错误页面");
+    }
+    let truncated = truncate_utf8(body, 400);
+    if truncated.len() < body.len() {
+        eyre!("预料之外的状态码({status}): {truncated}...")
+    } else {
+        eyre!("预料之外的状态码({status}): {body}")
     }
 }
 
@@ -1285,6 +1621,15 @@ fn create_api_client(app: &AppHandle) -> ClientWithMiddleware {
     let mut headers = HeaderMap::new();
     headers.insert("user-agent", HeaderValue::from_static(USER_AGENT));
     headers.insert("referer", HeaderValue::from_static(REFERRER));
+    headers.insert("origin", HeaderValue::from_static(ORIGIN));
+    headers.insert(
+        "accept",
+        HeaderValue::from_static("application/json, text/plain, */*"),
+    );
+    headers.insert(
+        "accept-language",
+        HeaderValue::from_static("zh-CN,zh;q=0.9,en;q=0.8"),
+    );
 
     let client = reqwest::ClientBuilder::new()
         .set_proxy(app, "api_client")
@@ -1297,10 +1642,7 @@ fn create_api_client(app: &AppHandle) -> ClientWithMiddleware {
         .unwrap();
 
     reqwest_middleware::ClientBuilder::new(client)
-        .with(RetryTransientMiddleware::new_with_policy_and_strategy(
-            retry_policy,
-            BiliApiRetryableStrategy,
-        ))
+        .with(RetryTransientMiddleware::new_with_policy(retry_policy))
         .build()
 }
 
@@ -1555,9 +1897,11 @@ pub struct BiliResp {
 
 #[cfg(test)]
 mod tests {
+    use reqwest::StatusCode;
+
     use super::{
         HEALTHY_UPOS_MIRRORS, encode_sessdata, expand_with_healthy_upos_mirrors, rewrite_url_host,
-        sort_and_dedup_media_urls,
+        sort_and_dedup_media_urls, summarize_unexpected_status,
     };
 
     #[test]
@@ -1643,5 +1987,26 @@ mod tests {
 
         let non_upos = vec!["https://mirror.example.com/v.m4s?sig=3".to_string()];
         assert_eq!(expand_with_healthy_upos_mirrors(non_upos.clone()), non_upos);
+    }
+
+    #[test]
+    fn summarize_unexpected_status_formats_412_html_and_long_body() {
+        let html_412 = "<!DOCTYPE html><html lang=\"zh-cn\"><title>出错啦!</title></html>";
+        let err_412 = summarize_unexpected_status(StatusCode::PRECONDITION_FAILED, html_412);
+        let msg_412 = err_412.to_string();
+        assert!(msg_412.contains("412 Precondition Failed"));
+        assert!(!msg_412.contains("<!DOCTYPE"));
+
+        let html_500 = "  <html><body>error</body></html>";
+        let err_500 = summarize_unexpected_status(StatusCode::INTERNAL_SERVER_ERROR, html_500);
+        let msg_500 = err_500.to_string();
+        assert!(msg_500.contains("HTML 错误页面"));
+        assert!(!msg_500.contains("<body>"));
+
+        let long_utf8 = "中".repeat(200);
+        let err_long = summarize_unexpected_status(StatusCode::BAD_GATEWAY, &long_utf8);
+        let msg_long = err_long.to_string();
+        assert!(msg_long.ends_with("..."));
+        assert!(msg_long.len() < long_utf8.len());
     }
 }

@@ -3,7 +3,13 @@ import { BangumiFollowInfo, commands, EpInBangumiFollow } from '../../../binding
 import { computed, onUnmounted, ref, useTemplateRef, watch } from 'vue'
 import { useStore } from '../../../store.ts'
 import BangumiFollowCard from './BangumiFollowCard.vue'
-import { useEpisodeDropdown, useEpisodeSelection } from '../../../utils.tsx'
+import {
+  BatchAddItemResult,
+  isRateLimitError,
+  runBatchAdd,
+  useEpisodeDropdown,
+  useEpisodeSelection,
+} from '../../../utils.tsx'
 import { PartialSelectionOptions, SelectionArea } from '@viselect/vue'
 import { NButton, NDropdown, NPagination, NSelect, SelectOption, useMessage } from 'naive-ui'
 
@@ -175,19 +181,19 @@ async function getBangumiFollowInfo(page: number) {
   bangumiFollowInfo.value = result.data
 }
 
-async function downloadSeason(seasonId: number): Promise<boolean> {
+async function downloadSeason(seasonId: number): Promise<BatchAddItemResult> {
   // 获取番剧信息，用于创建下载任务
   const result = await commands.getBangumiInfo({ SeasonId: seasonId })
   if (result.status === 'error') {
     console.error(result.error)
-    return false
+    return { ok: false, rateLimited: isRateLimitError(result.error) }
   }
   const info = result.data
   // 创建下载任务
   await commands.createDownloadTasks({
     Bangumi: { info, ep_ids: info.episodes.map((ep) => ep.ep_id) },
   })
-  return true
+  return { ok: true }
 }
 
 function stopBatchDownload() {
@@ -204,37 +210,36 @@ async function downloadCheckedEpisodes() {
   cancelBatchDownload.value = false
   batchDownloadProgressText.value = `添加中 0/${seasonIds.length}`
 
-  let successCount = 0
-  let failCount = 0
   try {
-    for (let i = 0; i < seasonIds.length; i += 1) {
-      if (cancelBatchDownload.value) {
-        break
-      }
-      batchDownloadProgressText.value = `添加中 ${i + 1}/${seasonIds.length}`
-      const seasonId = seasonIds[i]
-      const ok = await downloadSeason(seasonId)
-      if (ok) {
-        successCount += 1
+    const summary = await runBatchAdd({
+      items: seasonIds,
+      worker: downloadSeason,
+      shouldCancel: () => cancelBatchDownload.value,
+      onProgress: (completed, total) => {
+        batchDownloadProgressText.value = `添加中 ${completed}/${total}`
+      },
+      onItemSuccess: (seasonId) => {
         checkedIds.value.delete(seasonId)
         const card = bangumiFollowCardRefsMap.value.get(seasonId)
         if (card !== undefined) {
           card.playDownloadAnimation()
         }
-      } else {
-        failCount += 1
-      }
-      if (i + 1 < seasonIds.length && !cancelBatchDownload.value) {
-        await new Promise((resolve) => setTimeout(resolve, 250))
-      }
-    }
+      },
+      concurrency: 2,
+      delayMs: 80,
+      maxConsecutiveRateLimits: 2,
+    })
 
-    if (cancelBatchDownload.value) {
-      message.warning(`已停止添加：成功 ${successCount} 部，失败 ${failCount} 部`)
-    } else if (failCount > 0) {
-      message.warning(`批量添加完成：成功 ${successCount} 部，失败 ${failCount} 部`)
+    if (summary.rateLimited) {
+      message.error(
+        `触发 B 站风控限制（412），已自动暂停批量添加（成功 ${summary.successCount} 部，失败 ${summary.failCount} 部），请稍等 1–2 分钟或检查代理设置后重试`,
+      )
+    } else if (summary.canceled) {
+      message.warning(`已停止添加：成功 ${summary.successCount} 部，失败 ${summary.failCount} 部`)
+    } else if (summary.failCount > 0) {
+      message.warning(`批量添加完成：成功 ${summary.successCount} 部，失败 ${summary.failCount} 部`)
     } else {
-      message.success(`已添加 ${successCount} 部剧集到下载队列`)
+      message.success(`已添加 ${summary.successCount} 部剧集到下载队列`)
     }
   } finally {
     downloadingChecked.value = false

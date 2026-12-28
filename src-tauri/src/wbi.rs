@@ -22,6 +22,8 @@ struct WbiImgRespData {
 #[derive(Deserialize)]
 struct WeiRespData {
     wbi_img: WbiImgRespData,
+    #[serde(default)]
+    mid: Option<i64>,
 }
 
 const WBI_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(3600);
@@ -72,6 +74,9 @@ impl BiliClient {
             }
         }
 
+        // 在获取 api_sem 之前先确保会话指纹 Cookie 就绪，避免信号量死锁
+        self.ensure_session_cookies().await;
+
         let _permit = self.api_sem.acquire().await?;
         // 获取信号量后二次检查缓存，避免并发请求重复拉取 nav
         {
@@ -94,7 +99,9 @@ impl BiliClient {
         let status = http_resp.status();
         let body = http_resp.text().await?;
         if status != reqwest::StatusCode::OK {
-            return Err(eyre!("预料之外的状态码({status}): {body}"));
+            return Err(crate::bili_client::summarize_unexpected_status(
+                status, &body,
+            ));
         }
         // 尝试将body解析为BiliResp
         let bili_resp: BiliResp =
@@ -107,6 +114,10 @@ impl BiliClient {
         let data_str = data.to_string();
         let wei_resp_data: WeiRespData = serde_json::from_str(&data_str)
             .wrap_err(format!("将data解析为Data失败: {data_str}"))?;
+
+        if let Some(mid) = wei_resp_data.mid {
+            self.record_dede_user_id(mid);
+        }
 
         let img_url = wei_resp_data.wbi_img.img_url;
         let sub_url = wei_resp_data.wbi_img.sub_url;

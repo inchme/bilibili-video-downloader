@@ -3,7 +3,13 @@ import { commands, DeviceType, HistoryDetail, HistoryInfo } from '../../../bindi
 import { computed, inject, onUnmounted, ref, useTemplateRef, watch } from 'vue'
 import { searchPaneRefKey } from '../../../injection_keys.ts'
 import HistoryCard from './HistoryCard.vue'
-import { useEpisodeDropdown, useEpisodeSelection } from '../../../utils.tsx'
+import {
+  BatchAddItemResult,
+  isRateLimitError,
+  runBatchAdd,
+  useEpisodeDropdown,
+  useEpisodeSelection,
+} from '../../../utils.tsx'
 import { PartialSelectionOptions, SelectionArea } from '@viselect/vue'
 import FloatLabelInput from '../../../components/FloatLabelInput.vue'
 import { PhMagnifyingGlass } from '@phosphor-icons/vue'
@@ -230,16 +236,16 @@ function clearCheckedIds() {
   checkedIds.value.clear()
 }
 
-async function downloadNormalEpisode(aid: number): Promise<boolean> {
+async function downloadNormalEpisode(aid: number): Promise<BatchAddItemResult> {
   // 获取普通视频信息，用于创建下载任务
   const result = await commands.getNormalInfo({ Aid: aid })
   if (result.status === 'error') {
     console.error(result.error)
-    return false
+    return { ok: false, rateLimited: isRateLimitError(result.error) }
   }
   // 创建下载任务
   await commands.createDownloadTasks({ Normal: { info: result.data, aid_cid_pairs: [[aid, null]] } })
-  return true
+  return { ok: true }
 }
 
 function stopBatchDownload() {
@@ -256,37 +262,36 @@ async function downloadCheckedEpisodes() {
   cancelBatchDownload.value = false
   batchDownloadProgressText.value = `添加中 0/${aids.length}`
 
-  let successCount = 0
-  let failCount = 0
   try {
-    for (let i = 0; i < aids.length; i += 1) {
-      if (cancelBatchDownload.value) {
-        break
-      }
-      batchDownloadProgressText.value = `添加中 ${i + 1}/${aids.length}`
-      const aid = aids[i]
-      const ok = await downloadNormalEpisode(aid)
-      if (ok) {
-        successCount += 1
+    const summary = await runBatchAdd({
+      items: aids,
+      worker: downloadNormalEpisode,
+      shouldCancel: () => cancelBatchDownload.value,
+      onProgress: (completed, total) => {
+        batchDownloadProgressText.value = `添加中 ${completed}/${total}`
+      },
+      onItemSuccess: (aid) => {
         checkedIds.value.delete(aid)
         const card = historyCardRefsMap.value.get(aid)
         if (card !== undefined) {
           card.playDownloadAnimation()
         }
-      } else {
-        failCount += 1
-      }
-      if (i + 1 < aids.length && !cancelBatchDownload.value) {
-        await new Promise((resolve) => setTimeout(resolve, 250))
-      }
-    }
+      },
+      concurrency: 2,
+      delayMs: 80,
+      maxConsecutiveRateLimits: 2,
+    })
 
-    if (cancelBatchDownload.value) {
-      message.warning(`已停止添加：成功 ${successCount} 个，失败 ${failCount} 个`)
-    } else if (failCount > 0) {
-      message.warning(`批量添加完成：成功 ${successCount} 个，失败 ${failCount} 个`)
+    if (summary.rateLimited) {
+      message.error(
+        `触发 B 站风控限制（412），已自动暂停批量添加（成功 ${summary.successCount} 个，失败 ${summary.failCount} 个），请稍等 1–2 分钟或检查代理设置后重试`,
+      )
+    } else if (summary.canceled) {
+      message.warning(`已停止添加：成功 ${summary.successCount} 个，失败 ${summary.failCount} 个`)
+    } else if (summary.failCount > 0) {
+      message.warning(`批量添加完成：成功 ${summary.successCount} 个，失败 ${summary.failCount} 个`)
     } else {
-      message.success(`已添加 ${successCount} 个视频到下载队列`)
+      message.success(`已添加 ${summary.successCount} 个视频到下载队列`)
     }
   } finally {
     downloadingChecked.value = false

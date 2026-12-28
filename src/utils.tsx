@@ -311,3 +311,108 @@ const codecTypeNameMap: Record<CodecType, string> = {
 export function getCodecTypeName(codecType: CodecType, customMap?: Partial<Record<CodecType, string>>): string {
   return customMap?.[codecType] ?? codecTypeNameMap[codecType]
 }
+
+export interface BatchAddItemResult {
+  ok: boolean
+  rateLimited?: boolean
+}
+
+export interface BatchAddOptions<T> {
+  items: T[]
+  worker: (item: T) => Promise<BatchAddItemResult>
+  shouldCancel: () => boolean
+  onProgress?: (completed: number, total: number) => void
+  onItemSuccess?: (item: T) => void
+  concurrency?: number
+  delayMs?: number
+  maxConsecutiveRateLimits?: number
+}
+
+export interface BatchAddSummary {
+  successCount: number
+  failCount: number
+  canceled: boolean
+  rateLimited: boolean
+}
+
+export function isRateLimitError(error: unknown): boolean {
+  const text = typeof error === 'string' ? error : JSON.stringify(error ?? '')
+  return text.includes('412') || text.includes('Precondition Failed') || text.includes('风控限制')
+}
+
+export async function runBatchAdd<T>(options: BatchAddOptions<T>): Promise<BatchAddSummary> {
+  const {
+    items,
+    worker,
+    shouldCancel,
+    onProgress,
+    onItemSuccess,
+    concurrency = 2,
+    delayMs = 80,
+    maxConsecutiveRateLimits = 2,
+  } = options
+
+  const total = items.length
+  let nextIndex = 0
+  let completed = 0
+  let successCount = 0
+  let failCount = 0
+  let consecutiveRateLimits = 0
+  let rateLimited = false
+  let canceled = false
+
+  const workerCount = Math.max(1, Math.min(concurrency, total))
+
+  async function runWorker(workerIdx: number) {
+    if (workerIdx > 0 && delayMs > 0) {
+      await new Promise((resolve) => setTimeout(resolve, workerIdx * delayMs))
+    }
+
+    while (true) {
+      if (shouldCancel()) {
+        canceled = true
+        break
+      }
+      if (rateLimited) {
+        break
+      }
+      const currentIdx = nextIndex
+      if (currentIdx >= total) {
+        break
+      }
+      nextIndex += 1
+      const item = items[currentIdx]
+
+      const res = await worker(item)
+      completed += 1
+      if (res.ok) {
+        successCount += 1
+        consecutiveRateLimits = 0
+        onItemSuccess?.(item)
+      } else {
+        failCount += 1
+        if (res.rateLimited) {
+          consecutiveRateLimits += 1
+          if (consecutiveRateLimits >= maxConsecutiveRateLimits) {
+            rateLimited = true
+          }
+        } else {
+          consecutiveRateLimits = 0
+        }
+      }
+      onProgress?.(completed, total)
+
+      if (delayMs > 0 && !shouldCancel() && !rateLimited && nextIndex < total) {
+        await new Promise((resolve) => setTimeout(resolve, delayMs))
+      }
+    }
+  }
+
+  await Promise.all(Array.from({ length: workerCount }, (_, idx) => runWorker(idx)))
+
+  if (shouldCancel()) {
+    canceled = true
+  }
+
+  return { successCount, failCount, canceled, rateLimited }
+}

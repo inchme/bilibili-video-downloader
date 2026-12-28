@@ -1,4 +1,5 @@
 mod bili_client;
+mod bili_cookies;
 mod commands;
 mod config;
 mod danmaku_xml_to_ass;

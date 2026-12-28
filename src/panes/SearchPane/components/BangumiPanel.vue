@@ -3,7 +3,14 @@ import { BangumiSearchResult, commands, EpInBangumi } from '../../../bindings.ts
 import { PartialSelectionOptions, SelectionArea } from '@viselect/vue'
 import { ref, nextTick, watch, computed, onUnmounted, useTemplateRef } from 'vue'
 import CollectionCard from './CollectionCard.vue'
-import { useEpisodeCard, useEpisodeDropdown, useEpisodeSelection } from '../../../utils.tsx'
+import {
+  BatchAddItemResult,
+  isRateLimitError,
+  runBatchAdd,
+  useEpisodeCard,
+  useEpisodeDropdown,
+  useEpisodeSelection,
+} from '../../../utils.tsx'
 import EpisodeCard, { EpisodeInfo } from './EpisodeCard.vue'
 import { NButton, NCollapseTransition, NDropdown, NTab, NTabs, useMessage } from 'naive-ui'
 
@@ -184,46 +191,42 @@ async function downloadCheckedEpisodes() {
   cancelBatchDownload.value = false
   batchDownloadProgressText.value = `添加中 0/${aids.length}`
 
-  let successCount = 0
-  let failCount = 0
   try {
-    for (let i = 0; i < aids.length; i += 1) {
-      if (cancelBatchDownload.value) {
-        break
-      }
-      const aid = aids[i]
-      const ep = showingEpisodes.value.find((item) => item.aid === aid)
-      if (ep === undefined) {
-        continue
-      }
-      batchDownloadProgressText.value = `添加中 ${i + 1}/${aids.length}`
-
-      if (ep.link_type === null) {
-        await downloadBangumiEpisode(ep.ep_id)
-        successCount += 1
-        checkedIds.value.delete(ep.aid)
-        playCardDownloadAnimation(ep.aid)
-      } else {
-        const ok = await downloadNormalEpisode(ep.aid)
-        if (ok) {
-          successCount += 1
-          checkedIds.value.delete(ep.aid)
-          playCardDownloadAnimation(ep.aid)
-        } else {
-          failCount += 1
+    const summary = await runBatchAdd({
+      items: aids,
+      worker: async (aid): Promise<BatchAddItemResult> => {
+        const ep = showingEpisodes.value.find((item) => item.aid === aid)
+        if (ep === undefined) {
+          return { ok: false }
         }
-        if (i + 1 < aids.length && !cancelBatchDownload.value) {
-          await new Promise((resolve) => setTimeout(resolve, 250))
+        if (ep.link_type === null) {
+          return downloadBangumiEpisode(ep.ep_id)
         }
-      }
-    }
+        return downloadNormalEpisode(ep.aid)
+      },
+      shouldCancel: () => cancelBatchDownload.value,
+      onProgress: (completed, total) => {
+        batchDownloadProgressText.value = `添加中 ${completed}/${total}`
+      },
+      onItemSuccess: (aid) => {
+        checkedIds.value.delete(aid)
+        playCardDownloadAnimation(aid)
+      },
+      concurrency: 2,
+      delayMs: 80,
+      maxConsecutiveRateLimits: 2,
+    })
 
-    if (cancelBatchDownload.value) {
-      message.warning(`已停止添加：成功 ${successCount} 个，失败 ${failCount} 个`)
-    } else if (failCount > 0) {
-      message.warning(`批量添加完成：成功 ${successCount} 个，失败 ${failCount} 个`)
+    if (summary.rateLimited) {
+      message.error(
+        `触发 B 站风控限制（412），已自动暂停批量添加（成功 ${summary.successCount} 个，失败 ${summary.failCount} 个），请稍等 1–2 分钟或检查代理设置后重试`,
+      )
+    } else if (summary.canceled) {
+      message.warning(`已停止添加：成功 ${summary.successCount} 个，失败 ${summary.failCount} 个`)
+    } else if (summary.failCount > 0) {
+      message.warning(`批量添加完成：成功 ${summary.successCount} 个，失败 ${summary.failCount} 个`)
     } else {
-      message.success(`已添加 ${successCount} 个视频到下载队列`)
+      message.success(`已添加 ${summary.successCount} 个视频到下载队列`)
     }
   } finally {
     downloadingChecked.value = false
@@ -232,21 +235,21 @@ async function downloadCheckedEpisodes() {
   }
 }
 
-async function downloadBangumiEpisode(epId: number): Promise<boolean> {
+async function downloadBangumiEpisode(epId: number): Promise<BatchAddItemResult> {
   await commands.createDownloadTasks({ Bangumi: { ep_ids: [epId], info: props.bangumiResult.info } })
-  return true
+  return { ok: true }
 }
 
-async function downloadNormalEpisode(aid: number): Promise<boolean> {
+async function downloadNormalEpisode(aid: number): Promise<BatchAddItemResult> {
   // 获取普通视频信息，用于创建下载任务
   const getNormalInfoResult = await commands.getNormalInfo({ Aid: aid })
   if (getNormalInfoResult.status === 'error') {
     console.error(getNormalInfoResult.error)
-    return false
+    return { ok: false, rateLimited: isRateLimitError(getNormalInfoResult.error) }
   }
   // 创建下载任务
   await commands.createDownloadTasks({ Normal: { info: getNormalInfoResult.data, aid_cid_pairs: [[aid, null]] } })
-  return true
+  return { ok: true }
 }
 
 function playCardDownloadAnimation(aid: number) {
