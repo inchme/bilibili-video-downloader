@@ -202,8 +202,8 @@ jobs:
           path: artifacts/*
 
   create-release:
-    if: ${{ always() && needs.windows-build.result == 'success' && ((github.event_name == 'push' && needs.linux-build.result == 'success' && needs.macos-build.result == 'success') || (github.event_name == 'workflow_dispatch' && inputs.publish_release)) }}
-    needs: [ windows-build, linux-build, macos-build ]
+    if: ${{ always() && needs.windows-build.result == 'success' && ((github.event_name == 'push' && needs.linux-build.result == 'success' && needs.macos-build.result == 'success') || (github.event_name == 'workflow_dispatch' && inputs.publish_release && (inputs.windows_only || (needs.linux-build.result == 'success' && needs.macos-build.result == 'success')))) }}
+    needs: [windows-build, linux-build, macos-build]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -212,31 +212,49 @@ jobs:
         uses: actions/download-artifact@v4
         with:
           name: windows-assets
-          path: artifacts/windows
+          path: artifacts
 
       - name: Download Linux assets
         if: needs.linux-build.result == 'success'
         uses: actions/download-artifact@v4
         with:
           name: linux-assets
-          path: artifacts/linux
+          path: artifacts
 
       - name: Download macOS aarch64 assets
         if: needs.macos-build.result == 'success'
         uses: actions/download-artifact@v4
         with:
           name: macos-assets-aarch64
-          path: artifacts/macos-aarch64
+          path: artifacts
 
       - name: Download macOS x86_64 assets
         if: needs.macos-build.result == 'success'
         uses: actions/download-artifact@v4
         with:
           name: macos-assets-x86_64
-          path: artifacts/macos-x86_64
+          path: artifacts
 
       - name: List files in artifacts directory
-        run: ls -R artifacts
+        run: ls -la artifacts
+
+      - name: Resolve release metadata
+        id: release_meta
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_TAG: ${{ inputs.release_tag }}
+          REF_NAME: ${{ github.ref_name }}
+          APP_VERSION: ${{ needs.windows-build.outputs.VERSION }}
+        run: |
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            TAG="${INPUT_TAG:-v${APP_VERSION}-mod}"
+            NAME="${TAG}（基于原作者 v${APP_VERSION} 优化修改版）"
+          else
+            TAG="$REF_NAME"
+            NAME="Desktop App v${APP_VERSION}"
+          fi
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "name=$NAME" >> "$GITHUB_OUTPUT"
 
       - name: Create GitHub Release
         id: create_release
@@ -244,13 +262,25 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         with:
-          tag_name: ${{ github.event_name == 'workflow_dispatch' && (inputs.release_tag || format('v{0}-mod', needs.windows-build.outputs.VERSION)) || github.ref_name }}
-          name: ${{ github.event_name == 'workflow_dispatch' && format('{0}（基于原作者 v{1} 优化修改版）', (inputs.release_tag || format('v{0}-mod', needs.windows-build.outputs.VERSION)), needs.windows-build.outputs.VERSION) || format('Desktop App v{0}', needs.windows-build.outputs.VERSION) }}
+          tag_name: ${{ steps.release_meta.outputs.tag }}
+          name: ${{ steps.release_meta.outputs.name }}
+          target_commitish: ${{ github.sha }}
           body: |
             基于原作者 [lanyeeee/bilibili-video-downloader](https://github.com/lanyeeee/bilibili-video-downloader)（v${{ needs.windows-build.outputs.VERSION }}，MIT License）修改优化。
 
-            - **`*_windows_x64_portable.zip`（推荐）**：便携版，解压后覆盖原目录的 exe 即可，保留现有配置与下载数据。
-            - **`*_windows_x64.exe`**：NSIS 安装包。
-          files: artifacts/**/*
+            ### 下载与升级说明
+            - **`*_windows_x64_portable.zip`（推荐）**：便携版（内置 `bilibili-video-downloader.exe` 与 `com.lanyeeee.bilibili-video-downloader-ffmpeg.exe`）。先完全退出旧版程序，解压后覆盖放回原目录即可，保留原有登录状态、配置与已下载视频。
+            - **`*_windows_x64.exe`**：NSIS 安装包，适合首次安装到系统目录的用户。
+            - 首次运行若出现 Windows SmartScreen 提示「已保护你的电脑」，点击 **「更多信息」→「仍要运行」** 即可。
+
+            ### 主要修复与新增功能
+            1. **CDN 403/404 容灾**：选流自动避开易 `403` 的部分华为云节点（`mirrorhw` / `mirrorhwo1` / `estghw`），分片遇 `403`/`404` 自动切换备用链接或健康 `upos` 镜像域名重试，并加入熔断保护与长任务链接自动刷新。
+            2. **并发提速与 4K 支持**：开启音视频并行下载、4MB 分片与公平调度，顶部支持实时调整「同时下载」任务数（1–8，立即生效）；普通视频、番剧、课程补齐 `fourk=1` 参数。
+            3. **跨页全选与批量下载**：收藏夹新增「全选整个收藏夹」；UP 主投稿、稍后再看、历史记录、追番追剧、番剧支持翻页保留勾选、批量添加进度与「停止添加」；分 P 弹窗新增「下载全部分P (N)」。
+            4. **任务管理与稳定性**：未完成列表支持状态筛选、关键词/BV 搜索及「全部继续 / 全部暂停 / 重试失败」；已完成列表支持搜索与「清空记录」（不删除本地视频）；同视频未完成任务自动去重；配置文件、任务进度与插件元数据统一原子写入。
+            5. **弹幕与章节容错**：XML 转 ASS 自动跳过异常或高级单条弹幕，不再阻断整任务完成；长视频分段弹幕按段号排序；章节/广告元数据获取失败时自动降级警告并跳过。
+
+            详细使用方法与说明请见仓库 [README.md](https://github.com/inchme/bilibili-video-downloader#readme)。
+          files: artifacts/*
           draft: ${{ github.event_name == 'push' }}
           prerelease: false
