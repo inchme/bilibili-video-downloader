@@ -65,7 +65,9 @@ defineExpose({ playDownloadAnimation, ep: props.ep })
         draggable="false" />
       <div class="flex flex-col ml-1">
         <span class="line-clamp-2" :title="ep.title">{{ ep.title }}</span>
-        <span class="text-gray mt-auto">{{ ep.season_type_name }} · {{ ep.areas[0].name }}</span>
+        <span class="text-gray mt-auto">
+          {{ ep.areas[0]?.name ? `${ep.season_type_name} · ${ep.areas[0].name}` : ep.season_type_name }}
+        </span>
         <span class="text-gray">{{ ep.new_ep.index_show }}</span>
         <span class="text-gray">{{ ep.progress }}</span>
       </div>

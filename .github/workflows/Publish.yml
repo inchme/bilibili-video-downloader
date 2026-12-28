@@ -46,6 +46,12 @@ jobs:
       - name: Install Rust stable
         uses: dtolnay/rust-toolchain@stable
 
+      - name: Rust cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            src-tauri -> target
+
       - name: Install pnpm
         uses: pnpm/action-setup@v4
         with:
@@ -65,6 +71,9 @@ jobs:
 
       - name: Zip portable to release assets
         run: |
+          if (-not (Test-Path "src-tauri/target/release/com.lanyeeee.bilibili-video-downloader-ffmpeg.exe")) {
+            Copy-Item "src-tauri/ffmpeg/com.lanyeeee.bilibili-video-downloader-ffmpeg-x86_64-pc-windows-msvc.exe" "src-tauri/target/release/com.lanyeeee.bilibili-video-downloader-ffmpeg.exe"
+          }
           cd src-tauri/target/release
           7z a -tzip ../../../artifacts/${{ env.REPO_NAME }}_${{ env.VERSION }}_windows_x64_portable.zip ${{ env.REPO_NAME }}.exe com.lanyeeee.bilibili-video-downloader-ffmpeg.exe
 
@@ -119,6 +128,10 @@ jobs:
 
       - name: Zip portable to release assets
         run: |
+          if [ ! -f "src-tauri/target/release/com.lanyeeee.bilibili-video-downloader-ffmpeg" ]; then
+            cp src-tauri/ffmpeg/com.lanyeeee.bilibili-video-downloader-ffmpeg-x86_64-unknown-linux-gnu src-tauri/target/release/com.lanyeeee.bilibili-video-downloader-ffmpeg
+            chmod +x src-tauri/target/release/com.lanyeeee.bilibili-video-downloader-ffmpeg
+          fi
           cd src-tauri/target/release
           tar -czf ../../../artifacts/${{ env.REPO_NAME }}_${{ env.VERSION }}_linux_amd64_portable.tar.gz ${{ env.REPO_NAME }} com.lanyeeee.bilibili-video-downloader-ffmpeg
 

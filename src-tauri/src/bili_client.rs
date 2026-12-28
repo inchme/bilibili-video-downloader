@@ -1115,7 +1115,7 @@ impl BiliClient {
                 let reply =
                     DmSegMobileReply::decode(body).wrap_err("将body解析为DmSegMobileReply失败")?;
 
-                Ok(reply)
+                Ok((segment_index, reply))
             };
             join_set.spawn(segment_task.instrument(segment_span));
         }
@@ -1130,7 +1130,9 @@ impl BiliClient {
             replies.push(reply);
         }
 
-        Ok(replies)
+        replies.sort_by_key(|(segment_index, _)| *segment_index);
+
+        Ok(replies.into_iter().map(|(_, reply)| reply).collect())
     }
 
     #[instrument(level = "error", skip_all, fields(url = url))]

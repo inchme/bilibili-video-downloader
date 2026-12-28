@@ -169,7 +169,13 @@ let unListenLogEvent: () => void | undefined
 onMounted(() => {
   events.logEvent
     .listen(({ payload: logEvent }) => {
-      const logMetadata: LogMetadata = JSON.parse(logEvent.jsonRaw)
+      let logMetadata: LogMetadata
+      try {
+        logMetadata = JSON.parse(logEvent.jsonRaw)
+      } catch (err) {
+        console.error('解析实时日志失败', err)
+        return
+      }
 
       const logRecord = logMetadataToLogRecord(logMetadata)
       liveLogRecords.value.push(logRecord)
@@ -295,6 +301,9 @@ function jumpToTop() {
 }
 
 function jumpToBottom() {
+  if (filteredLogs.value.length === 0) {
+    return
+  }
   vListRef.value?.scrollToIndex(filteredLogs.value.length - 1)
 }
 

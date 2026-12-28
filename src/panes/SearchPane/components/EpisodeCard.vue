@@ -1,5 +1,5 @@
 <script setup lang="tsx">
-import { computed, inject, onMounted, onUpdated, useTemplateRef } from 'vue'
+import { computed, inject, useTemplateRef } from 'vue'
 import {
   BangumiSearchResult,
   CheeseSearchResult,
@@ -19,9 +19,6 @@ import { ensureHttps, extractBvid, isElementInViewport, playTaskToQueueAnimation
 import { navDownloadButtonRefKey } from '../../../injection_keys.ts'
 import { SearchType } from '../SearchPane.vue'
 import IconButton from '../../../components/IconButton.vue'
-
-onMounted(() => console.log('EpisodeCard mounted'))
-onUpdated(() => console.log('EpisodeCard updated'))
 
 const dialog = useDialog()
 
