@@ -10,6 +10,14 @@ on:
         description: "Only build Windows installer and portable zip"
         type: boolean
         default: true
+      publish_release:
+        description: "Publish GitHub Release after build completes"
+        type: boolean
+        default: false
+      release_tag:
+        description: "Release tag name when publish_release is true (e.g. v0.2.1-mod.2)"
+        type: string
+        default: ""
 
 env:
   REPO_NAME: bilibili-video-downloader
@@ -194,7 +202,7 @@ jobs:
           path: artifacts/*
 
   create-release:
-    if: github.event_name == 'push'
+    if: ${{ always() && needs.windows-build.result == 'success' && ((github.event_name == 'push' && needs.linux-build.result == 'success' && needs.macos-build.result == 'success') || (github.event_name == 'workflow_dispatch' && inputs.publish_release)) }}
     needs: [ windows-build, linux-build, macos-build ]
     runs-on: ubuntu-latest
     permissions:
@@ -207,18 +215,21 @@ jobs:
           path: artifacts/windows
 
       - name: Download Linux assets
+        if: needs.linux-build.result == 'success'
         uses: actions/download-artifact@v4
         with:
           name: linux-assets
           path: artifacts/linux
 
       - name: Download macOS aarch64 assets
+        if: needs.macos-build.result == 'success'
         uses: actions/download-artifact@v4
         with:
           name: macos-assets-aarch64
           path: artifacts/macos-aarch64
 
       - name: Download macOS x86_64 assets
+        if: needs.macos-build.result == 'success'
         uses: actions/download-artifact@v4
         with:
           name: macos-assets-x86_64
@@ -233,13 +244,13 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         with:
-          name: Desktop App v${{ needs.windows-build.outputs.VERSION }}
+          tag_name: ${{ github.event_name == 'workflow_dispatch' && (inputs.release_tag || format('v{0}-mod', needs.windows-build.outputs.VERSION)) || github.ref_name }}
+          name: ${{ github.event_name == 'workflow_dispatch' && format('{0}（基于原作者 v{1} 优化修改版）', (inputs.release_tag || format('v{0}-mod', needs.windows-build.outputs.VERSION)), needs.windows-build.outputs.VERSION) || format('Desktop App v{0}', needs.windows-build.outputs.VERSION) }}
           body: |
-            Take a look at the assets to download and install this app.
-          files: |
-            artifacts/windows/*
-            artifacts/linux/*
-            artifacts/macos-aarch64/*
-            artifacts/macos-x86_64/*
-          draft: true
+            基于原作者 [lanyeeee/bilibili-video-downloader](https://github.com/lanyeeee/bilibili-video-downloader)（v${{ needs.windows-build.outputs.VERSION }}，MIT License）修改优化。
+
+            - **`*_windows_x64_portable.zip`（推荐）**：便携版，解压后覆盖原目录的 exe 即可，保留现有配置与下载数据。
+            - **`*_windows_x64.exe`**：NSIS 安装包。
+          files: artifacts/**/*
+          draft: ${{ github.event_name == 'push' }}
           prerelease: false
