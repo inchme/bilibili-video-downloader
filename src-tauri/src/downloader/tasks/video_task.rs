@@ -31,7 +31,7 @@ use crate::{
     utils,
 };
 
-const CHUNK_SIZE: u64 = 4 * 1024 * 1024; // 4MB
+const CHUNK_SIZE: u64 = 2 * 1024 * 1024; // 2MB
 const MAX_CONSECUTIVE_CHUNK_FAILURES: usize = 5;
 
 #[derive(Default, Debug, Clone, PartialEq, Serialize, Deserialize, Type)]
@@ -311,6 +311,7 @@ impl VideoTask {
 
         let mut join_set = JoinSet::new();
         let download_manager = download_task.app.get_download_manager();
+        let stream_guard = download_manager.enter_video_stream();
         let mut consecutive_failures = 0usize;
         loop {
             let window = download_manager.fair_chunk_limit(false);
@@ -373,6 +374,7 @@ impl VideoTask {
         }
 
         while join_set.join_next().await.is_some() {}
+        drop(stream_guard);
 
         download_task.flush_progress();
 

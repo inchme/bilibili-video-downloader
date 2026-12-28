@@ -31,7 +31,7 @@ use crate::{
     utils,
 };
 
-const CHUNK_SIZE: u64 = 4 * 1024 * 1024; // 4MB
+const CHUNK_SIZE: u64 = 2 * 1024 * 1024; // 2MB
 const MAX_CONSECUTIVE_CHUNK_FAILURES: usize = 5;
 
 #[derive(Default, Debug, Clone, PartialEq, Serialize, Deserialize, Type)]

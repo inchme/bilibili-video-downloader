@@ -194,18 +194,18 @@ defineExpose({
 
 <template>
   <div class="h-full flex flex-col overflow-hidden">
-    <div class="flex items-center flex-wrap gap-2 px-2 mb-1 flex-shrink-0">
+    <div class="px-2 flex-shrink-0">
       <span class="animate-pulse text-violet">左键拖动进行框选，右键打开菜单</span>
-      <div class="ml-auto flex items-center flex-wrap gap-2">
-        <n-input size="tiny" class="w-44" v-model:value="searchKeyword" clearable placeholder="筛选标题/BV..." />
-        <n-button size="tiny" :disabled="completedProgresses.length === 0" @click="clearCompletedTasks">
-          清空记录 ({{ completedProgresses.length }})
-        </n-button>
-      </div>
+    </div>
+    <div class="flex items-center flex-wrap gap-2 px-2 my-1 flex-shrink-0">
+      <n-input size="tiny" style="width: 180px" v-model:value="searchKeyword" clearable placeholder="筛选标题/BV..." />
+      <n-button class="ml-auto" size="tiny" :disabled="completedProgresses.length === 0" @click="clearCompletedTasks">
+        清空记录 ({{ completedProgresses.length }})
+      </n-button>
     </div>
 
     <SelectionArea ref="selectionAreaRef" :options="selectionOptions" @move="updateSelectedIds" @start="unselectAll" />
-    <div class="completed-progresses-selection-container flex-1 flex flex-col px-2" @contextmenu="showDropdown">
+    <div class="completed-progresses-selection-container flex-1 min-h-0 flex flex-col px-2" @contextmenu="showDropdown">
       <DownloadProgress
         v-for="[taskId, p] in currentPageProgresses"
         :key="taskId"

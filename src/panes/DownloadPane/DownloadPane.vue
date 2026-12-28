@@ -29,6 +29,13 @@ function handleTaskConcurrencyUpdate(value: number | null) {
   store.config.task_concurrency = Math.min(8, Math.max(1, Math.round(value)))
 }
 
+function handleChunkConcurrencyUpdate(value: number | null) {
+  if (store.config === undefined || value === null || !Number.isFinite(value)) {
+    return
+  }
+  store.config.chunk_concurrency = Math.min(32, Math.max(1, Math.round(value)))
+}
+
 function applyTaskProgressIndicator(progressData: ProgressData, includePostMedia: boolean) {
   const videoTask = progressData.video_task
   const audioTask = progressData.audio_task
@@ -197,13 +204,29 @@ onMounted(async () => {
           <div class="flex items-center gap-1 whitespace-nowrap">
             <span>同时下载：</span>
             <n-input-number
-              class="w-20"
+              style="width: 84px"
               size="small"
               :value="store.config.task_concurrency"
               :min="1"
               :max="8"
               :precision="0"
               @update:value="handleTaskConcurrencyUpdate" />
+          </div>
+        </template>
+      </n-tooltip>
+      <n-tooltip placement="bottom" trigger="hover">
+        <div>所有任务共享的最大并发分片数，修改后立即生效；建议 12~24，调高可显著提速</div>
+        <template #trigger>
+          <div class="flex items-center gap-1 whitespace-nowrap">
+            <span>分片并发：</span>
+            <n-input-number
+              style="width: 88px"
+              size="small"
+              :value="store.config.chunk_concurrency"
+              :min="1"
+              :max="32"
+              :precision="0"
+              @update:value="handleChunkConcurrencyUpdate" />
           </div>
         </template>
       </n-tooltip>

@@ -94,6 +94,7 @@ impl DownloadChunkTask {
         }
 
         let bili_client = self.download_task.app.get_bili_client();
+        let byte_per_sec = Arc::clone(&self.download_task.app.get_download_manager().byte_per_sec);
         let mut last_err = None;
         let url_count = self.urls.len();
         let max_attempts = url_count.clamp(4, 8);
@@ -102,17 +103,14 @@ impl DownloadChunkTask {
         for attempt in 0..max_attempts {
             let url_idx = (start_idx + attempt) % url_count;
             let url = &self.urls[url_idx];
-            match bili_client.get_media_chunk(url, self.start, self.end).await {
+            match bili_client
+                .get_media_chunk(url, self.start, self.end, &byte_per_sec)
+                .await
+            {
                 Ok(chunk_data) => {
                     if attempt > 0 {
                         self.preferred_url_index.store(url_idx, Ordering::Relaxed);
                     }
-                    let len = chunk_data.len() as u64;
-                    self.download_task
-                        .app
-                        .get_download_manager()
-                        .byte_per_sec
-                        .fetch_add(len, Ordering::Relaxed);
                     // 将下载的内容写入文件，放到阻塞线程池避免卡住 Tokio 调度线程
                     let file = Arc::clone(&self.file);
                     let start = self.start;

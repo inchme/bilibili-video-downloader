@@ -301,11 +301,13 @@ defineExpose({
 
 <template>
   <div class="h-full flex flex-col overflow-hidden">
-    <div class="flex items-center flex-wrap gap-2 px-2 mb-1 flex-shrink-0">
+    <div class="px-2 flex-shrink-0">
       <span class="animate-pulse text-violet">左键拖动进行框选，右键打开菜单，双击暂停/继续，失败的任务也可以继续</span>
-      <div v-if="uncompletedProgresses.length > 0" class="ml-auto flex items-center flex-wrap gap-2">
-        <n-select size="tiny" class="w-28" v-model:value="statusFilter" :options="statusFilterOptions" />
-        <n-input size="tiny" class="w-40" v-model:value="searchKeyword" clearable placeholder="筛选标题/BV..." />
+    </div>
+    <div v-if="uncompletedProgresses.length > 0" class="flex items-center flex-wrap gap-2 px-2 my-1 flex-shrink-0">
+      <n-select size="tiny" style="width: 112px" v-model:value="statusFilter" :options="statusFilterOptions" />
+      <n-input size="tiny" style="width: 180px" v-model:value="searchKeyword" clearable placeholder="筛选标题/BV..." />
+      <div class="ml-auto flex items-center gap-2">
         <n-button size="tiny" :disabled="resumableIds.length === 0" @click="resumeAllTasks">全部继续</n-button>
         <n-button size="tiny" :disabled="pausableIds.length === 0" @click="pauseAllTasks">全部暂停</n-button>
         <n-button v-if="failedIds.length > 0" size="tiny" type="error" @click="retryFailedTasks">
@@ -315,7 +317,9 @@ defineExpose({
     </div>
 
     <SelectionArea ref="selectionAreaRef" :options="selectionOptions" @move="updateSelectedIds" @start="unselectAll" />
-    <div class="flex-1 flex flex-col uncompleted-progresses-selection-container px-2" @contextmenu="showDropdown">
+    <div
+      class="flex-1 min-h-0 flex flex-col uncompleted-progresses-selection-container px-2"
+      @contextmenu="showDropdown">
       <DownloadProgress
         v-for="[taskId, p] in currentPageProgresses"
         :key="taskId"

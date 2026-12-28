@@ -40,11 +40,7 @@ const videoFormatOptions = computed<VideoFormatOption[]>(() => {
     codecType: 'Unknown',
   }
 
-  if (availableMediaFormats.value === undefined) {
-    return [priorityOption]
-  }
-
-  const videoQualitiesAndCodecTypes = availableMediaFormats.value.video_qualities_and_codec_types
+  const videoQualitiesAndCodecTypes = availableMediaFormats.value?.video_qualities_and_codec_types ?? []
 
   const options: VideoFormatOption[] = videoQualitiesAndCodecTypes.map((videoQualityAndCodecType) => {
     const videoQuality = videoQualityAndCodecType.video_quality
@@ -57,6 +53,20 @@ const videoFormatOptions = computed<VideoFormatOption[]>(() => {
     }
   })
 
+  const currentQuality = progressData.value.video_task.video_quality
+  const currentCodec = progressData.value.video_task.codec_type
+  if (currentQuality !== 'Unknown' && currentCodec !== 'Unknown') {
+    const currentValue = toVideoFormatSelectValue(currentQuality, currentCodec)
+    if (!options.some((opt) => opt.value === currentValue)) {
+      options.unshift({
+        label: `${getVideoQualityName(currentQuality)} - ${getCodecTypeName(currentCodec)}`,
+        value: currentValue,
+        videoQuality: currentQuality,
+        codecType: currentCodec,
+      })
+    }
+  }
+
   return [priorityOption, ...options]
 })
 
@@ -66,13 +76,19 @@ const audioFormatOptions = computed<AudioFormatOption[]>(() => {
     value: 'Unknown',
   }
 
-  if (availableMediaFormats.value === undefined) {
-    return [priorityOption]
-  }
+  const audioQualities = availableMediaFormats.value?.audio_qualities ?? []
 
-  const options: AudioFormatOption[] = availableMediaFormats.value.audio_qualities.map((quality) => {
+  const options: AudioFormatOption[] = audioQualities.map((quality) => {
     return { label: getAudioQualityName(quality), value: quality }
   })
+
+  const currentAudioQuality = progressData.value.audio_task.audio_quality
+  if (currentAudioQuality !== 'Unknown' && !options.some((opt) => opt.value === currentAudioQuality)) {
+    options.unshift({
+      label: getAudioQualityName(currentAudioQuality),
+      value: currentAudioQuality,
+    })
+  }
 
   return [priorityOption, ...options]
 })

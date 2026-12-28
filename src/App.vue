@@ -49,14 +49,14 @@ const themeOverrides: GlobalThemeOverrides = {
 
 <template>
   <n-config-provider :theme-overrides="themeOverrides" :locale="zhCN" :date-locale="dateZhCN">
-    <n-dialog-provider>
-      <n-modal-provider>
-        <n-notification-provider placement="bottom-right" :max="3">
-          <n-message-provider>
+    <n-notification-provider placement="bottom-right" :max="3">
+      <n-message-provider>
+        <n-dialog-provider>
+          <n-modal-provider>
             <AppContent />
-          </n-message-provider>
-        </n-notification-provider>
-      </n-modal-provider>
-    </n-dialog-provider>
+          </n-modal-provider>
+        </n-dialog-provider>
+      </n-message-provider>
+    </n-notification-provider>
   </n-config-provider>
 </template>

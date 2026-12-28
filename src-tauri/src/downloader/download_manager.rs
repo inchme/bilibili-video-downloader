@@ -3,7 +3,7 @@ use std::{
     path::PathBuf,
     sync::{
         Arc,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicU64, AtomicUsize, Ordering},
     },
     time::Duration,
 };
@@ -99,10 +99,21 @@ impl Drop for DynamicPermit {
     }
 }
 
+pub struct VideoStreamGuard {
+    active_video_streams: Arc<AtomicUsize>,
+}
+
+impl Drop for VideoStreamGuard {
+    fn drop(&mut self) {
+        self.active_video_streams.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
 pub struct DownloadManager {
     pub app: AppHandle,
     pub task_limiter: Arc<DynamicLimiter>,
     pub media_chunk_limiter: Arc<DynamicLimiter>,
+    pub active_video_streams: Arc<AtomicUsize>,
     pub byte_per_sec: Arc<AtomicU64>,
     pub download_tasks: RwLock<HashMap<String, Arc<DownloadTask>>>,
 }
@@ -118,6 +129,7 @@ impl DownloadManager {
             app,
             task_limiter: DynamicLimiter::new(task_concurrency),
             media_chunk_limiter: DynamicLimiter::new(chunk_concurrency),
+            active_video_streams: Arc::new(AtomicUsize::new(0)),
             byte_per_sec: Arc::new(AtomicU64::new(0)),
             download_tasks: RwLock::new(HashMap::new()),
         };
@@ -135,12 +147,19 @@ impl DownloadManager {
         self.media_chunk_limiter.set_limit(chunk_concurrency);
     }
 
+    pub fn enter_video_stream(&self) -> VideoStreamGuard {
+        self.active_video_streams.fetch_add(1, Ordering::Relaxed);
+        VideoStreamGuard {
+            active_video_streams: Arc::clone(&self.active_video_streams),
+        }
+    }
+
     pub fn fair_chunk_limit(&self, is_audio: bool) -> usize {
-        calc_fair_chunk_limit(
-            self.media_chunk_limiter.limit(),
-            self.task_limiter.in_use(),
-            is_audio,
-        )
+        let active_streams = self
+            .active_video_streams
+            .load(Ordering::Relaxed)
+            .min(self.task_limiter.in_use());
+        calc_fair_chunk_limit(self.media_chunk_limiter.limit(), active_streams, is_audio)
     }
 
     #[instrument(level = "error", skip_all)]
@@ -433,21 +452,44 @@ fn should_skip_duplicate_key(
     !active_keys.insert(key)
 }
 
-fn calc_fair_chunk_limit(total_chunks: usize, active_tasks: usize, is_audio: bool) -> usize {
+fn calc_fair_chunk_limit(
+    total_chunks: usize,
+    active_video_streams: usize,
+    is_audio: bool,
+) -> usize {
     let total_chunks = total_chunks.max(1);
-    let active_tasks = active_tasks.max(1);
     if is_audio {
-        (total_chunks / (active_tasks * 2)).clamp(1, 2)
+        return (total_chunks / 2).clamp(2, 4).min(total_chunks);
+    }
+    let active_video_streams = active_video_streams.max(1);
+    if active_video_streams == 1 {
+        total_chunks
+    } else if active_video_streams == 2 {
+        ((total_chunks * 3) / 4)
+            .max(total_chunks.div_ceil(2))
+            .min(total_chunks)
     } else {
-        total_chunks.div_ceil(active_tasks).max(2).min(total_chunks)
+        ((total_chunks * 2) / 3)
+            .max(total_chunks.div_ceil(active_video_streams))
+            .min(total_chunks)
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use std::{collections::HashSet, time::Duration};
+    use std::{
+        collections::HashSet,
+        sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        },
+        time::Duration,
+    };
 
-    use super::{DynamicLimiter, EpisodeType, calc_fair_chunk_limit, should_skip_duplicate_key};
+    use super::{
+        DynamicLimiter, EpisodeType, VideoStreamGuard, calc_fair_chunk_limit,
+        should_skip_duplicate_key,
+    };
 
     #[tokio::test]
     async fn dynamic_limiter_respects_limit_and_live_increase() {
@@ -504,12 +546,28 @@ mod tests {
 
     #[test]
     fn fair_chunk_limit_balances_video_and_audio_streams() {
+        assert_eq!(calc_fair_chunk_limit(16, 0, false), 16);
         assert_eq!(calc_fair_chunk_limit(16, 1, false), 16);
-        assert_eq!(calc_fair_chunk_limit(16, 3, false), 6);
-        assert_eq!(calc_fair_chunk_limit(16, 4, false), 4);
-        assert_eq!(calc_fair_chunk_limit(16, 3, true), 2);
+        assert_eq!(calc_fair_chunk_limit(16, 2, false), 12);
+        assert_eq!(calc_fair_chunk_limit(16, 3, false), 10);
+        assert_eq!(calc_fair_chunk_limit(6, 1, false), 6);
+        assert_eq!(calc_fair_chunk_limit(6, 3, false), 4);
+        assert_eq!(calc_fair_chunk_limit(16, 3, true), 4);
+        assert_eq!(calc_fair_chunk_limit(6, 3, true), 3);
         assert_eq!(calc_fair_chunk_limit(1, 1, false), 1);
-        assert_eq!(calc_fair_chunk_limit(16, 10, true), 1);
+        assert_eq!(calc_fair_chunk_limit(1, 1, true), 1);
+    }
+
+    #[test]
+    fn video_stream_guard_decrements_on_drop() {
+        let counter = Arc::new(AtomicUsize::new(1));
+        {
+            let _guard = VideoStreamGuard {
+                active_video_streams: Arc::clone(&counter),
+            };
+            assert_eq!(counter.load(Ordering::Relaxed), 1);
+        }
+        assert_eq!(counter.load(Ordering::Relaxed), 0);
     }
 
     #[test]

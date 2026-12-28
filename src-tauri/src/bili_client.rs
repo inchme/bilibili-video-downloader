@@ -1,6 +1,9 @@
 use std::{
     collections::HashSet,
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
     time::{Duration, Instant},
 };
 
@@ -1207,32 +1210,45 @@ impl BiliClient {
         media_url: &str,
         start: u64,
         end: u64,
+        byte_per_sec: &AtomicU64,
     ) -> eyre::Result<Bytes> {
         let request = self
             .media_client
             .read()
             .get(media_url)
             .header("range", format!("bytes={start}-{end}"));
-        let http_resp = request.send().await?;
+        let mut http_resp = request.send().await?;
         // 检查http响应状态码
         let status = http_resp.status();
         if status != StatusCode::PARTIAL_CONTENT && !(status == StatusCode::OK && start == 0) {
             return Err(eyre::Report::new(MediaStatusError(status)));
         }
 
-        let bytes = http_resp.bytes().await?;
         let expected_len = end
             .checked_sub(start)
             .and_then(|d| d.checked_add(1))
             .ok_or_eyre("分片范围无效")?;
-        if bytes.len() as u64 != expected_len {
+        let capacity = usize::try_from(expected_len).wrap_err("分片范围超出内存上限")?;
+        let mut buf = Vec::with_capacity(capacity);
+
+        while let Some(piece) = http_resp.chunk().await? {
+            if (buf.len() as u64).saturating_add(piece.len() as u64) > expected_len {
+                return Err(eyre!(
+                    "分片数据长度超出预期: 期望 {expected_len} 字节，已超出上限"
+                ));
+            }
+            byte_per_sec.fetch_add(piece.len() as u64, Ordering::Relaxed);
+            buf.extend_from_slice(&piece);
+        }
+
+        if buf.len() as u64 != expected_len {
             return Err(eyre!(
                 "分片数据长度不匹配: 期望 {expected_len} 字节，实际 {} 字节",
-                bytes.len()
+                buf.len()
             ));
         }
 
-        Ok(bytes)
+        Ok(Bytes::from(buf))
     }
 
     #[instrument(level = "error", skip_all, fields(media_url = media_url))]
