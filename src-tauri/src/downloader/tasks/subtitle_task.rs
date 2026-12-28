@@ -46,7 +46,9 @@ impl SubtitleTask {
         let bili_client = download_task.app.get_bili_client();
 
         for subtitle_detail in &player_info.subtitle.subtitles {
-            let url = format!("http:{}", subtitle_detail.subtitle_url);
+            let Some(url) = utils::normalize_http_url(&subtitle_detail.subtitle_url) else {
+                continue;
+            };
             let subtitle = bili_client
                 .get_subtitle(&url)
                 .await

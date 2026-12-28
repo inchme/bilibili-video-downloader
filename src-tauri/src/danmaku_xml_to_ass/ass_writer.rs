@@ -15,11 +15,12 @@ impl fmt::Display for TimePoint {
     #[allow(clippy::cast_sign_loss)]
     #[allow(clippy::cast_lossless)]
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        let secs = self.t.floor() as u32;
+        let t = self.t.max(0.0);
+        let secs = t.floor() as u32;
         let hour = secs / 3600;
         let minutes = (secs % 3600) / 60;
 
-        let left = self.t - (hour * 3600) as f64 - (minutes * 60) as f64;
+        let left = t - (hour * 3600) as f64 - (minutes * 60) as f64;
 
         write!(f, "{hour}:{minutes:02}:{left:05.2}")
     }
@@ -173,12 +174,17 @@ impl<W: Write> AssWriter<W> {
         )?;
         Ok(())
     }
+
+    pub fn flush(&mut self) -> eyre::Result<()> {
+        self.f.flush()?;
+        Ok(())
+    }
 }
 
 fn escape_text(text: &str) -> Cow<'_, str> {
     let text = text.trim();
-    if memchr::memchr(b'\n', text.as_bytes()).is_some() {
-        Cow::from(text.replace('\n', "\\N"))
+    if memchr::memchr2(b'\n', b'\r', text.as_bytes()).is_some() {
+        Cow::from(text.replace("\r\n", "\\N").replace(['\n', '\r'], "\\N"))
     } else {
         Cow::from(text)
     }

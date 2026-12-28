@@ -1,21 +1,27 @@
 <script setup lang="ts">
 import { commands, GetUserVideoInfoParams, UserVideoSearchResult } from '../../../bindings.ts'
-import { computed, inject, ref, useTemplateRef, watch } from 'vue'
+import { computed, inject, onUnmounted, ref, useTemplateRef, watch } from 'vue'
 import EpisodeCard, { EpisodeInfo } from './EpisodeCard.vue'
 import { useEpisodeCard, useEpisodeDropdown, useEpisodeSelection } from '../../../utils.tsx'
 import { PartialSelectionOptions, SelectionArea } from '@viselect/vue'
 import { searchPaneRefKey } from '../../../injection_keys.ts'
-import { NButton, NDropdown, NPagination } from 'naive-ui'
+import { NButton, NDropdown, NPagination, useMessage } from 'naive-ui'
 
 const userVideoResult = defineModel<UserVideoSearchResult>('userVideoResult', { required: true })
 
+const message = useMessage()
 const searchPaneRef = inject(searchPaneRefKey)
 
-const currentPage = ref<number>(1)
+let ownerMid: number | undefined = userVideoResult.value.list.vlist[0]?.mid
+const currentPage = ref<number>(userVideoResult.value.page.pn)
 const pageCount = computed<number>(() => {
   const count = userVideoResult.value.page.count
-  const ps = userVideoResult.value.page.ps
-  return Math.ceil(count / ps)
+  const ps = Math.max(1, userVideoResult.value.page.ps)
+  return Math.max(1, Math.ceil(count / ps))
+})
+
+const currentPageIds = computed<number[]>(() => {
+  return userVideoResult.value.list.vlist.map((ep) => ep.aid)
 })
 
 const selectionOptions: PartialSelectionOptions = {
@@ -27,13 +33,41 @@ const selectionAreaRef = useTemplateRef('selectionAreaRef')
 const { selectedIds, updateSelectedIds, unselectAll } = useEpisodeSelection()
 const checkedIds = ref<Set<number>>(new Set())
 
-watch(userVideoResult, () => {
-  currentPage.value = userVideoResult.value.page.pn
+const allCurrentPageChecked = computed<boolean>(() => {
+  return currentPageIds.value.length > 0 && currentPageIds.value.every((id) => checkedIds.value.has(id))
+})
+const checkedCount = computed<number>(() => checkedIds.value.size)
 
+const selectingAllUser = ref<boolean>(false)
+const selectAllProgressText = ref<string>('全选全部投稿')
+let userFetchToken = 0
+const allUserCache = new Map<number, number[]>()
+
+const downloadingChecked = ref<boolean>(false)
+const cancelBatchDownload = ref<boolean>(false)
+const batchDownloadProgressText = ref<string>('')
+
+onUnmounted(() => {
+  userFetchToken += 1
+  cancelBatchDownload.value = true
+})
+
+watch(userVideoResult, (newResult) => {
+  currentPage.value = newResult.page.pn
   selectedIds.value.clear()
-  checkedIds.value.clear()
   selectionAreaRef.value?.selection?.clearSelection()
   selectionAreaRef.value?.$el.scrollTo({ top: 0, behavior: 'instant' })
+
+  const newOwnerMid = newResult.list.vlist[0]?.mid
+  if (newOwnerMid !== undefined && newOwnerMid !== ownerMid) {
+    ownerMid = newOwnerMid
+    checkedIds.value.clear()
+    allUserCache.clear()
+    userFetchToken += 1
+    selectingAllUser.value = false
+    selectAllProgressText.value = '全选全部投稿'
+    cancelBatchDownload.value = true
+  }
 })
 
 const episodeCardRefs = useTemplateRef('episodeCardRefs')
@@ -57,7 +91,7 @@ const { dropdownX, dropdownY, dropdownShowing, dropdownOptions, showDropdown } =
     dropdownShowing.value = false
   },
   () => {
-    userVideoResult.value.list.vlist.forEach((ep) => selectedIds.value.add(ep.aid))
+    currentPageIds.value.forEach((aid) => selectedIds.value.add(aid))
     dropdownShowing.value = false
   },
 )
@@ -91,37 +125,193 @@ const { downloadEpisode, checkboxChecked, handleCheckboxClick, handleContextMenu
   },
 )
 
-async function downloadNormalEpisode(aid: number) {
+function toggleSelectCurrentPage() {
+  if (currentPageIds.value.length === 0) {
+    return
+  }
+  if (allCurrentPageChecked.value) {
+    currentPageIds.value.forEach((id) => checkedIds.value.delete(id))
+  } else {
+    currentPageIds.value.forEach((id) => checkedIds.value.add(id))
+  }
+}
+
+function clearCheckedIds() {
+  checkedIds.value.clear()
+}
+
+async function selectAllInUser() {
+  if (selectingAllUser.value || downloadingChecked.value) {
+    return
+  }
+  const targetMid = ownerMid ?? userVideoResult.value.list.vlist[0]?.mid
+  if (targetMid === undefined) {
+    message.warning('当前没有可加载的投稿')
+    return
+  }
+
+  const cached = allUserCache.get(targetMid)
+  if (cached !== undefined) {
+    cached.forEach((id) => checkedIds.value.add(id))
+    message.success(`已全选投稿共 ${cached.length} 个视频`)
+    return
+  }
+
+  const MAX_PAGES = 200
+  let totalPages = Math.min(MAX_PAGES, pageCount.value)
+  const token = ++userFetchToken
+  selectingAllUser.value = true
+  selectAllProgressText.value = `加载 0/${totalPages} 页`
+
+  const idSet = new Set<number>()
+  let completed = true
+  let hitCap = false
+
+  try {
+    for (let page = 1; page <= totalPages && page <= MAX_PAGES; page += 1) {
+      if (token !== userFetchToken || targetMid !== ownerMid) {
+        return
+      }
+
+      let pageData: UserVideoSearchResult
+      if (page === userVideoResult.value.page.pn && targetMid === ownerMid) {
+        pageData = userVideoResult.value
+      } else {
+        const result = await commands.getUserVideoInfo({ mid: targetMid, pn: page })
+        if (token !== userFetchToken || targetMid !== ownerMid) {
+          return
+        }
+        if (result.status === 'error') {
+          console.error(result.error)
+          message.error(`拉取第 ${page} 页失败，已保留已加载的 ${idSet.size} 个视频`)
+          completed = false
+          break
+        }
+        pageData = result.data
+      }
+
+      const rawPages = Math.max(1, Math.ceil(pageData.page.count / Math.max(1, pageData.page.ps)))
+      if (rawPages > MAX_PAGES) {
+        hitCap = true
+      }
+      totalPages = Math.max(totalPages, Math.min(MAX_PAGES, rawPages))
+
+      const vlist = pageData.list.vlist
+      for (const ep of vlist) {
+        idSet.add(ep.aid)
+      }
+
+      selectAllProgressText.value = `加载 ${page}/${totalPages} 页`
+      if (vlist.length === 0) {
+        break
+      }
+      if (page < totalPages && page < MAX_PAGES) {
+        await new Promise((resolve) => setTimeout(resolve, 200))
+      }
+    }
+
+    if (token !== userFetchToken || targetMid !== ownerMid) {
+      return
+    }
+
+    const ids = Array.from(idSet)
+    ids.forEach((id) => checkedIds.value.add(id))
+    if (completed) {
+      allUserCache.set(targetMid, ids)
+    }
+    if (hitCap) {
+      message.warning(`已达 ${MAX_PAGES} 页上限，已全选前 ${ids.length} 个投稿视频`)
+    } else {
+      message.success(`已全选投稿共 ${ids.length} 个视频`)
+    }
+  } finally {
+    if (token === userFetchToken) {
+      selectingAllUser.value = false
+      selectAllProgressText.value = '全选全部投稿'
+    }
+  }
+}
+
+async function downloadNormalEpisode(aid: number): Promise<boolean> {
   // 获取普通视频信息，用于创建下载任务
   const getNormalInfoResult = await commands.getNormalInfo({ Aid: aid })
   if (getNormalInfoResult.status === 'error') {
     console.error(getNormalInfoResult.error)
-    return
+    return false
   }
   // 创建下载任务
   await commands.createDownloadTasks({ Normal: { info: getNormalInfoResult.data, aid_cid_pairs: [[aid, null]] } })
+  return true
+}
+
+function stopBatchDownload() {
+  cancelBatchDownload.value = true
 }
 
 async function downloadCheckedEpisodes() {
-  for (const aid of checkedIds.value) {
-    // 创建下载任务
-    await downloadNormalEpisode(aid)
-    // 播放下载动画
-    const card = episodeCardRefsMap.value.get(aid)
-    if (card !== undefined) {
-      card.playDownloadAnimation()
+  if (downloadingChecked.value || checkedIds.value.size === 0) {
+    return
+  }
+
+  const aids = Array.from(checkedIds.value)
+  downloadingChecked.value = true
+  cancelBatchDownload.value = false
+  batchDownloadProgressText.value = `添加中 0/${aids.length}`
+
+  let successCount = 0
+  let failCount = 0
+  try {
+    for (let i = 0; i < aids.length; i += 1) {
+      if (cancelBatchDownload.value) {
+        break
+      }
+      batchDownloadProgressText.value = `添加中 ${i + 1}/${aids.length}`
+      const aid = aids[i]
+      const ok = await downloadNormalEpisode(aid)
+      if (ok) {
+        successCount += 1
+        checkedIds.value.delete(aid)
+        const card = episodeCardRefsMap.value.get(aid)
+        if (card !== undefined) {
+          card.playDownloadAnimation()
+        }
+      } else {
+        failCount += 1
+      }
+      if (i + 1 < aids.length && !cancelBatchDownload.value) {
+        await new Promise((resolve) => setTimeout(resolve, 250))
+      }
     }
-    await new Promise((resolve) => setTimeout(resolve, 200))
+
+    if (cancelBatchDownload.value) {
+      message.warning(`已停止添加：成功 ${successCount} 个，失败 ${failCount} 个`)
+    } else if (failCount > 0) {
+      message.warning(`批量添加完成：成功 ${successCount} 个，失败 ${failCount} 个`)
+    } else {
+      message.success(`已添加 ${successCount} 个视频到下载队列`)
+    }
+  } finally {
+    downloadingChecked.value = false
+    cancelBatchDownload.value = false
+    batchDownloadProgressText.value = ''
   }
 }
 
 async function getUserVideoInfo(page: number) {
+  const mid = ownerMid ?? userVideoResult.value.list.vlist[0]?.mid
+  if (mid === undefined) {
+    message.warning('当前没有可翻页的 UP 主信息')
+    return
+  }
+
+  const prevPage = currentPage.value
   currentPage.value = page
-  const mid = userVideoResult.value.list.vlist[0].mid
   const params: GetUserVideoInfoParams = { mid, pn: page }
   const result = await commands.getUserVideoInfo(params)
   if (result.status === 'error') {
     console.error(result.error)
+    currentPage.value = prevPage
+    message.error('获取投稿列表失败，请稍后重试')
     return
   }
   userVideoResult.value = result.data
@@ -153,9 +343,36 @@ async function getUserVideoInfo(page: number) {
       </div>
     </div>
 
-    <div class="flex gap-2 m-2 box-border">
+    <div class="flex flex-wrap items-center gap-2 m-2 box-border">
       <n-pagination :page-count="pageCount" :page="currentPage" @update:page="getUserVideoInfo($event)" />
-      <n-button class="ml-auto" size="small" type="primary" @click="downloadCheckedEpisodes">下载勾选视频</n-button>
+      <div class="ml-auto flex flex-wrap items-center gap-2">
+        <n-button size="small" :disabled="currentPageIds.length === 0" @click="toggleSelectCurrentPage">
+          {{ allCurrentPageChecked ? '取消本页' : '全选本页' }}
+        </n-button>
+        <n-button
+          size="small"
+          :disabled="selectingAllUser || downloadingChecked"
+          :loading="selectingAllUser"
+          @click="selectAllInUser">
+          {{ selectAllProgressText }}
+        </n-button>
+        <n-button v-if="checkedCount > 0" size="small" :disabled="downloadingChecked" @click="clearCheckedIds">
+          清空({{ checkedCount }})
+        </n-button>
+        <n-button v-if="downloadingChecked" size="small" type="warning" @click="stopBatchDownload">停止添加</n-button>
+        <n-button
+          size="small"
+          type="primary"
+          :disabled="checkedCount === 0 || downloadingChecked"
+          :loading="downloadingChecked"
+          @click="downloadCheckedEpisodes">
+          {{
+            downloadingChecked
+              ? batchDownloadProgressText
+              : `下载勾选视频${checkedCount > 0 ? `(${checkedCount})` : ''}`
+          }}
+        </n-button>
+      </div>
     </div>
 
     <n-dropdown

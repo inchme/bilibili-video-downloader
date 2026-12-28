@@ -1,23 +1,25 @@
-﻿use std::{sync::Arc, time::Duration};
+use std::{
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 use eyre::WrapErr;
-use parking_lot::RwLock;
+use parking_lot::{Mutex, RwLock};
 use tauri::AppHandle;
 use tauri_specta::Event;
-use tokio::{
-    sync::{SemaphorePermit, watch},
-    time::sleep,
-};
+use tokio::{sync::watch, time::sleep};
 use tracing::instrument;
 
 use crate::{
-    downloader::episode_type::EpisodeType,
+    downloader::{download_manager::DynamicPermit, episode_type::EpisodeType},
     events::DownloadEvent,
     extensions::{AppHandleExt, EyreReportToMessage},
     types::create_download_task_params::CreateDownloadTaskParams,
 };
 
 use super::{download_progress::DownloadProgress, download_task_state::DownloadTaskState};
+
+const CHUNK_SAVE_INTERVAL: Duration = Duration::from_secs(2);
 
 pub struct DownloadTask {
     pub app: AppHandle,
@@ -28,12 +30,16 @@ pub struct DownloadTask {
     pub task_id: String,
     pub trace_fields: DownloadTaskTraceFields,
     pub progress: RwLock<DownloadProgress>,
+    save_state: Mutex<Option<Instant>>,
 }
 
 impl DownloadTask {
     #[allow(clippy::too_many_lines)]
     #[instrument(level = "error", skip_all)]
-    pub fn from_params(app: &AppHandle, params: &CreateDownloadTaskParams) -> Vec<Arc<Self>> {
+    pub fn build_progresses_from_params(
+        app: &AppHandle,
+        params: &CreateDownloadTaskParams,
+    ) -> Vec<DownloadProgress> {
         use CreateDownloadTaskParams::{Bangumi, Cheese, Normal};
 
         let mut progresses = Vec::new();
@@ -115,61 +121,37 @@ impl DownloadTask {
             }
         }
 
-        let mut tasks = Vec::new();
-        for progress in progresses {
-            let span = tracing::error_span!(
-                "create_tasks",
-                task_id = progress.task_id,
-                episode_type = ?progress.episode_type,
-                aid = progress.aid,
-                bvid = progress.bvid,
-                cid = progress.cid,
-                ep_id = progress.ep_id,
-                collection_title = progress.collection_title,
-                episode_title = progress.episode_title,
-                episode_order = progress.episode_order,
-                part_title = progress.part_title,
-                part_order = progress.part_order,
-                up_name = progress.up_name,
-                up_uid = progress.up_uid,
-            );
-            let _enter = span.enter();
+        progresses
+    }
 
-            if let Err(err) = progress.save(app, true) {
-                let err_title = "保存下载进度到文件失败";
-                let message = err.to_message();
-                tracing::error!(err_title, message);
-            }
+    pub fn new_unspawned(app: AppHandle, progress: DownloadProgress) -> Arc<Self> {
+        let auto_start = app.get_config().read().auto_start_download_task;
+        let init_state = if auto_start {
+            DownloadTaskState::Pending
+        } else {
+            DownloadTaskState::Paused
+        };
 
-            let auto_start = app.get_config().read().auto_start_download_task;
-            let init_state = if auto_start {
-                DownloadTaskState::Pending
-            } else {
-                DownloadTaskState::Paused
-            };
+        let (state_sender, _) = watch::channel(init_state);
+        let (restart_sender, _) = watch::channel(());
+        let (cancel_sender, _) = watch::channel(());
+        let (delete_sender, _) = watch::channel(());
 
-            let (state_sender, _) = watch::channel(init_state);
-            let (restart_sender, _) = watch::channel(());
-            let (cancel_sender, _) = watch::channel(());
-            let (delete_sender, _) = watch::channel(());
+        Arc::new(Self {
+            app,
+            state_sender,
+            restart_sender,
+            cancel_sender,
+            delete_sender,
+            task_id: progress.task_id.clone(),
+            trace_fields: DownloadTaskTraceFields::from(&progress),
+            progress: RwLock::new(progress),
+            save_state: Mutex::new(None),
+        })
+    }
 
-            let task = Arc::new(Self {
-                app: app.clone(),
-                state_sender,
-                restart_sender,
-                cancel_sender,
-                delete_sender,
-                task_id: progress.task_id.clone(),
-                trace_fields: DownloadTaskTraceFields::from(&progress),
-                progress: RwLock::new(progress),
-            });
-
-            tauri::async_runtime::spawn(task.clone().process());
-
-            tasks.push(task);
-        }
-
-        tasks
+    pub fn spawn_process(self: Arc<Self>) {
+        tauri::async_runtime::spawn(self.process());
     }
 
     pub fn from_progress(app: AppHandle, progress: DownloadProgress) -> Arc<Self> {
@@ -192,9 +174,10 @@ impl DownloadTask {
             task_id: progress.task_id.clone(),
             trace_fields: DownloadTaskTraceFields::from(&progress),
             progress: RwLock::new(progress),
+            save_state: Mutex::new(None),
         });
 
-        tauri::async_runtime::spawn(task.clone().process());
+        task.clone().spawn_process();
 
         task
     }
@@ -332,32 +315,17 @@ impl DownloadTask {
     }
 
     #[instrument(level = "error", skip_all)]
-    async fn acquire_task_permit<'a>(&'a self, permit: &mut Option<SemaphorePermit<'a>>) {
-        *permit = match permit.take() {
-            // 如果有permit，则直接用
-            Some(permit) => Some(permit),
-            // 如果没有permit，则获取permit
-            None => match self
-                .app
-                .get_download_manager()
-                .inner()
-                .task_sem
-                .acquire()
-                .await
-                .map_err(eyre::Report::from)
-            {
-                Ok(permit) => Some(permit),
-                Err(err) => {
-                    let err_title = "获取下载任务的permit失败";
-                    let message = err.to_message();
-                    tracing::error!(err_title, message);
-
-                    self.set_state(DownloadTaskState::Failed);
-
-                    return;
-                }
-            },
-        };
+    async fn acquire_task_permit(&self, permit: &mut Option<DynamicPermit>) {
+        if permit.is_none() {
+            *permit = Some(
+                self.app
+                    .get_download_manager()
+                    .inner()
+                    .task_limiter
+                    .acquire()
+                    .await,
+            );
+        }
         // 如果当前任务状态不是`Pending`，则不将任务状态设置为`Downloading`
         if *self.state_sender.borrow() != DownloadTaskState::Pending {
             return;
@@ -377,22 +345,31 @@ impl DownloadTask {
     }
 
     #[instrument(level = "error", skip_all)]
-    async fn handle_state_change<'a>(
-        &'a self,
-        permit: &mut Option<SemaphorePermit<'a>>,
+    async fn handle_state_change(
+        &self,
+        permit: &mut Option<DynamicPermit>,
         state_receiver: &mut watch::Receiver<DownloadTaskState>,
     ) {
         let state = *state_receiver.borrow();
         let task_id = self.task_id.clone();
         let _ = DownloadEvent::TaskStateUpdate { task_id, state }.emit(&self.app);
 
+        if matches!(
+            state,
+            DownloadTaskState::Paused | DownloadTaskState::Failed | DownloadTaskState::Completed
+        ) {
+            self.flush_progress();
+        }
+
         if state == DownloadTaskState::Paused {
             // 稍微等一下再释放permit
             // 避免大批量暂停时，本应暂停的任务因拿到permit而稍微下载一小段(虽然最终会被暂停)
             sleep(Duration::from_millis(100)).await;
-            tracing::debug!("下载任务已暂停");
-            if let Some(permit) = permit.take() {
-                drop(permit);
+            if *state_receiver.borrow() == DownloadTaskState::Paused {
+                tracing::debug!("下载任务已暂停");
+                if let Some(permit) = permit.take() {
+                    drop(permit);
+                }
             }
         }
     }
@@ -433,27 +410,55 @@ impl DownloadTask {
     }
 
     #[instrument(level = "error", skip_all)]
-    pub fn update_progress(&self, update_fn: impl FnOnce(&mut DownloadProgress)) {
-        // 修改数据
-        let updated_progress = {
-            let mut progress = self.progress.write();
-            update_fn(&mut progress);
-            // TODO: 这里应该返回 progress.clone()
-            // 专门用一个 {} 框出来就是为了避免在emit和save期间仍持有写锁
-            // 然而这里弄错了progress的类型
-            // 错把progress当成了DownloadProgress，实则类型为RwLockWriteGuard
-            progress
-        };
-        // 发送更新事件并保存到文件
-        let _ = DownloadEvent::ProgressUpdate {
-            progress: updated_progress.clone(),
-        }
-        .emit(&self.app);
-
-        if let Err(err) = updated_progress.save(&self.app, false) {
+    pub fn flush_progress(&self) {
+        let mut last_save = self.save_state.lock();
+        let snapshot = self.progress.read().clone();
+        if let Err(err) = snapshot.save(&self.app, false) {
             let err_title = "保存下载进度到文件失败";
             let message = err.to_message();
             tracing::error!(err_title, message);
+        }
+        *last_save = Some(Instant::now());
+    }
+
+    #[instrument(level = "error", skip_all)]
+    pub fn update_progress(&self, update_fn: impl FnOnce(&mut DownloadProgress)) {
+        // 修改数据并立即克隆，避免在 emit 和 save 期间持有写锁
+        let updated_progress = {
+            let mut progress = self.progress.write();
+            update_fn(&mut progress);
+            progress.clone()
+        };
+        let _ = DownloadEvent::ProgressUpdate {
+            progress: updated_progress,
+        }
+        .emit(&self.app);
+
+        self.flush_progress();
+    }
+
+    #[instrument(level = "error", skip_all)]
+    pub fn update_chunk_progress(&self, update_fn: impl FnOnce(&mut DownloadProgress)) {
+        // 分片级高频更新：立即推送前端事件，磁盘落盘按 CHUNK_SAVE_INTERVAL 节流
+        let updated_progress = {
+            let mut progress = self.progress.write();
+            update_fn(&mut progress);
+            progress.clone()
+        };
+        let _ = DownloadEvent::ProgressUpdate {
+            progress: updated_progress,
+        }
+        .emit(&self.app);
+
+        let mut last_save = self.save_state.lock();
+        if last_save.is_none_or(|t| t.elapsed() >= CHUNK_SAVE_INTERVAL) {
+            let snapshot = self.progress.read().clone();
+            if let Err(err) = snapshot.save(&self.app, false) {
+                let err_title = "保存下载进度到文件失败";
+                let message = err.to_message();
+                tracing::error!(err_title, message);
+            }
+            *last_save = Some(Instant::now());
         }
     }
 }

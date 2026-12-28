@@ -12,7 +12,7 @@ const props = defineProps<{
   downloadButtonRef?: HTMLDivElement | null
 }>()
 
-function handleDownloadClick(aid: number, cid: number, event: MouseEvent) {
+function handleDownloadClick(aid: number, cid: number | null, event: MouseEvent) {
   const from = event.currentTarget
   const to = props.downloadButtonRef
 
@@ -33,7 +33,17 @@ function handleDownloadClick(aid: number, cid: number, event: MouseEvent) {
         :key="episodeInfo.cover"
         alt=""
         draggable="false" />
-      <div class="ml-2 font-bold text-base line-clamp-5">{{ episodeInfo.title }}</div>
+      <div class="ml-2 flex flex-col flex-1 gap-2 min-w-0">
+        <div class="font-bold text-base line-clamp-4">{{ episodeInfo.title }}</div>
+        <n-button
+          v-if="pages.length > 0"
+          class="w-fit"
+          size="tiny"
+          type="primary"
+          @click="handleDownloadClick(episodeInfo.aid, null, $event)">
+          下载全部分P ({{ pages.length }})
+        </n-button>
+      </div>
     </div>
     <div class="flex flex-col gap-1 overflow-auto mt-2">
       <div v-for="page in pages" class="whitespace-nowrap flex" :key="page.cid">

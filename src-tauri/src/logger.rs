@@ -8,7 +8,7 @@ use eyre::{OptionExt, WrapErr};
 use notify::{RecommendedWatcher, Watcher};
 use tauri::{AppHandle, Manager};
 use tauri_specta::Event;
-use tracing::{Instrument, Level, Subscriber, instrument};
+use tracing::{Level, Subscriber, instrument};
 use tracing_appender::{
     non_blocking::WorkerGuard,
     rolling::{RollingFileAppender, Rotation},
@@ -117,10 +117,7 @@ pub fn reload_file_logger() -> eyre::Result<()> {
 
 #[instrument(level = "error", skip_all)]
 pub fn disable_file_logger() -> eyre::Result<()> {
-    if let Some(guard) = GUARD.get().ok_or_eyre("GUARD未初始化")?.lock().take() {
-        drop(guard);
-    }
-    Ok(())
+    reload_file_logger()
 }
 
 #[instrument(level = "error", skip_all)]
@@ -162,19 +159,10 @@ where
 
 #[instrument(level = "error", skip_all)]
 async fn file_log_watcher(app: AppHandle) {
-    let (sender, mut receiver) = tokio::sync::mpsc::channel(1);
-    let event_handler_span = tracing::error_span!("file_log_watcher_event_handler");
+    let (sender, mut receiver) = tokio::sync::mpsc::channel(16);
 
     let event_handler = move |res| {
-        let send_event_task = async {
-            if let Err(err) = sender.send(res).await.map_err(eyre::Report::from) {
-                let err_title = "发送日志文件watcher事件失败";
-                let message = err.to_message();
-                tracing::error!(err_title, message);
-            }
-        };
-
-        tauri::async_runtime::block_on(send_event_task.instrument(event_handler_span.clone()));
+        let _ = sender.try_send(res);
     };
 
     let mut watcher = match RecommendedWatcher::new(event_handler, notify::Config::default())
@@ -198,6 +186,11 @@ async fn file_log_watcher(app: AppHandle) {
             return;
         }
     };
+
+    if !logs_dir.exists() && !app.get_config().read().enable_file_logger {
+        tracing::debug!("文件日志未启用且日志目录不存在，跳过日志文件监听");
+        return;
+    }
 
     if let Err(err) = watcher
         .watch(&logs_dir, notify::RecursiveMode::NonRecursive)

@@ -30,6 +30,7 @@ pub struct PlayerInfo {
     pub online_count: i64,
     pub need_login_subtitle: bool,
     pub subtitle: SubtitleInPlayerInfo,
+    #[serde(default, deserialize_with = "crate::types::deserialize_null_default")]
     pub view_points: Vec<ViewPoint>,
     pub preview_toast: String,
     pub options: Options,
@@ -121,6 +122,7 @@ pub struct SubtitleInPlayerInfo {
     pub allow_submit: bool,
     pub lan: String,
     pub lan_doc: String,
+    #[serde(default, deserialize_with = "crate::types::deserialize_null_default")]
     pub subtitles: Vec<SubtitleDetailInPlayerInfo>,
 }
 

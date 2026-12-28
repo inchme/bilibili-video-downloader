@@ -1,17 +1,19 @@
 <script setup lang="tsx">
 import { BangumiSearchResult, commands, EpInBangumi } from '../../../bindings.ts'
 import { PartialSelectionOptions, SelectionArea } from '@viselect/vue'
-import { ref, nextTick, watch, computed, useTemplateRef } from 'vue'
+import { ref, nextTick, watch, computed, onUnmounted, useTemplateRef } from 'vue'
 import CollectionCard from './CollectionCard.vue'
 import { useEpisodeCard, useEpisodeDropdown, useEpisodeSelection } from '../../../utils.tsx'
 import EpisodeCard, { EpisodeInfo } from './EpisodeCard.vue'
-import { NButton, NCollapseTransition, NDropdown, NTab, NTabs } from 'naive-ui'
+import { NButton, NCollapseTransition, NDropdown, NTab, NTabs, useMessage } from 'naive-ui'
 
 const props = defineProps<{
   bangumiResult: BangumiSearchResult
 }>()
 
+const message = useMessage()
 const collectionCardShowing = ref<boolean>(false)
+const tabsInstRef = useTemplateRef('tabsInstRef')
 
 const selectionOptions: PartialSelectionOptions = {
   selectables: '.selectable',
@@ -21,6 +23,14 @@ const selectionOptions: PartialSelectionOptions = {
 const selectionAreaRef = useTemplateRef('selectionAreaRef')
 const { selectedIds, updateSelectedIds, unselectAll } = useEpisodeSelection()
 const checkedIds = ref<Set<number>>(new Set())
+
+const downloadingChecked = ref<boolean>(false)
+const cancelBatchDownload = ref<boolean>(false)
+const batchDownloadProgressText = ref<string>('')
+
+onUnmounted(() => {
+  cancelBatchDownload.value = true
+})
 
 const rootDivRef = useTemplateRef('rootDivRef')
 const episodeCardRefs = useTemplateRef('episodeCardRefs')
@@ -105,6 +115,11 @@ const showingEpisodes = computed<EpInBangumi[]>(() => {
   return sections[currentTabIndex.value - 1].episodes
 })
 
+const currentTabCheckedIds = computed<number[]>(() => {
+  const currentTabAids = new Set(showingEpisodes.value.map((ep) => ep.aid))
+  return Array.from(checkedIds.value).filter((aid) => currentTabAids.has(aid))
+})
+
 watch(currentTabIndex, () => {
   selectionAreaRef.value?.$el.scrollTo({ top: 0, behavior: 'instant' })
 })
@@ -112,6 +127,7 @@ watch(currentTabIndex, () => {
 watch(
   () => props.bangumiResult,
   async () => {
+    cancelBatchDownload.value = true
     const episode = props.bangumiResult.ep
     if (episode === null) {
       currentTabIndex.value = 0
@@ -119,6 +135,8 @@ watch(
       checkedIds.value.clear()
       selectionAreaRef.value?.selection?.clearSelection()
       selectionAreaRef.value?.$el.scrollTo({ top: 0, behavior: 'instant' })
+      await nextTick()
+      tabsInstRef.value?.syncBarPosition()
       return
     }
 
@@ -138,6 +156,7 @@ watch(
     }
 
     await nextTick()
+    tabsInstRef.value?.syncBarPosition()
 
     if (rootDivRef.value === null) {
       return
@@ -151,36 +170,83 @@ watch(
   { immediate: true },
 )
 
+function stopBatchDownload() {
+  cancelBatchDownload.value = true
+}
+
 async function downloadCheckedEpisodes() {
-  for (const aid of checkedIds.value) {
-    const ep = showingEpisodes.value.find((ep) => ep.aid === aid)
-    if (ep === undefined) {
-      continue
+  const aids = currentTabCheckedIds.value
+  if (downloadingChecked.value || aids.length === 0) {
+    return
+  }
+
+  downloadingChecked.value = true
+  cancelBatchDownload.value = false
+  batchDownloadProgressText.value = `添加中 0/${aids.length}`
+
+  let successCount = 0
+  let failCount = 0
+  try {
+    for (let i = 0; i < aids.length; i += 1) {
+      if (cancelBatchDownload.value) {
+        break
+      }
+      const aid = aids[i]
+      const ep = showingEpisodes.value.find((item) => item.aid === aid)
+      if (ep === undefined) {
+        continue
+      }
+      batchDownloadProgressText.value = `添加中 ${i + 1}/${aids.length}`
+
+      if (ep.link_type === null) {
+        await downloadBangumiEpisode(ep.ep_id)
+        successCount += 1
+        checkedIds.value.delete(ep.aid)
+        playCardDownloadAnimation(ep.aid)
+      } else {
+        const ok = await downloadNormalEpisode(ep.aid)
+        if (ok) {
+          successCount += 1
+          checkedIds.value.delete(ep.aid)
+          playCardDownloadAnimation(ep.aid)
+        } else {
+          failCount += 1
+        }
+        if (i + 1 < aids.length && !cancelBatchDownload.value) {
+          await new Promise((resolve) => setTimeout(resolve, 250))
+        }
+      }
     }
-    if (ep.link_type === null) {
-      await downloadBangumiEpisode(ep.ep_id)
-      playCardDownloadAnimation(ep.aid)
+
+    if (cancelBatchDownload.value) {
+      message.warning(`已停止添加：成功 ${successCount} 个，失败 ${failCount} 个`)
+    } else if (failCount > 0) {
+      message.warning(`批量添加完成：成功 ${successCount} 个，失败 ${failCount} 个`)
     } else {
-      await downloadNormalEpisode(ep.aid)
-      playCardDownloadAnimation(ep.aid)
-      await new Promise((resolve) => setTimeout(resolve, 200))
+      message.success(`已添加 ${successCount} 个视频到下载队列`)
     }
+  } finally {
+    downloadingChecked.value = false
+    cancelBatchDownload.value = false
+    batchDownloadProgressText.value = ''
   }
 }
 
-async function downloadBangumiEpisode(epId: number) {
+async function downloadBangumiEpisode(epId: number): Promise<boolean> {
   await commands.createDownloadTasks({ Bangumi: { ep_ids: [epId], info: props.bangumiResult.info } })
+  return true
 }
 
-async function downloadNormalEpisode(aid: number) {
+async function downloadNormalEpisode(aid: number): Promise<boolean> {
   // 获取普通视频信息，用于创建下载任务
   const getNormalInfoResult = await commands.getNormalInfo({ Aid: aid })
   if (getNormalInfoResult.status === 'error') {
     console.error(getNormalInfoResult.error)
-    return
+    return false
   }
   // 创建下载任务
   await commands.createDownloadTasks({ Normal: { info: getNormalInfoResult.data, aid_cid_pairs: [[aid, null]] } })
+  return true
 }
 
 function playCardDownloadAnimation(aid: number) {
@@ -215,14 +281,34 @@ function playCardDownloadAnimation(aid: number) {
       </div>
     </div>
 
-    <n-tabs class="select-none mt-2" v-model:value="currentTabIndex" type="line" size="small" placement="bottom">
+    <n-tabs
+      ref="tabsInstRef"
+      class="select-none mt-2"
+      v-model:value="currentTabIndex"
+      type="line"
+      size="small"
+      placement="bottom">
       <n-tab v-for="(tabName, index) in tabNames" :key="index" :name="index" :tab="tabName" />
 
       <template #suffix>
-        <n-button class="ml-auto mb-2" size="small" @click="collectionCardShowing = !collectionCardShowing">
-          {{ collectionCardShowing ? '隐藏合集' : '显示合集' }}
-        </n-button>
-        <n-button class="mx-2 mb-2" size="small" type="primary" @click="downloadCheckedEpisodes">下载勾选视频</n-button>
+        <div class="flex items-center gap-2 ml-auto mr-2 mb-2">
+          <n-button size="small" @click="collectionCardShowing = !collectionCardShowing">
+            {{ collectionCardShowing ? '隐藏合集' : '显示合集' }}
+          </n-button>
+          <n-button v-if="downloadingChecked" size="small" type="warning" @click="stopBatchDownload">停止添加</n-button>
+          <n-button
+            size="small"
+            type="primary"
+            :disabled="currentTabCheckedIds.length === 0 || downloadingChecked"
+            :loading="downloadingChecked"
+            @click="downloadCheckedEpisodes">
+            {{
+              downloadingChecked
+                ? batchDownloadProgressText
+                : `下载勾选视频${currentTabCheckedIds.length > 0 ? `(${currentTabCheckedIds.length})` : ''}`
+            }}
+          </n-button>
+        </div>
       </template>
     </n-tabs>
 

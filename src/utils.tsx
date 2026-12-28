@@ -6,8 +6,19 @@ import TaskToQueueAnimation from './components/TaskToQueueAnimation.vue'
 import { EpisodeInfo } from './panes/SearchPane/components/EpisodeCard.vue'
 import { AudioQuality, CodecType, VideoQuality } from './bindings'
 
+function tryParseUrl(url: string): URL | undefined {
+  try {
+    return new URL(url)
+  } catch {
+    return undefined
+  }
+}
+
 export function extractAid(url: string): number | undefined {
-  const parsedUrl = new URL(url)
+  const parsedUrl = tryParseUrl(url)
+  if (parsedUrl === undefined) {
+    return
+  }
   const pathname = parsedUrl.pathname
   const segments = pathname.split('/')
   for (const segment of segments) {
@@ -22,7 +33,10 @@ export function extractAid(url: string): number | undefined {
 }
 
 export function extractBvid(url: string): string | undefined {
-  const parsedUrl = new URL(url)
+  const parsedUrl = tryParseUrl(url)
+  if (parsedUrl === undefined) {
+    return
+  }
   const pathname = parsedUrl.pathname
   const segments = pathname.split('/')
   for (const segment of segments) {
@@ -33,7 +47,10 @@ export function extractBvid(url: string): string | undefined {
 }
 
 export function extractEpId(url: string): number | undefined {
-  const parsedUrl = new URL(url)
+  const parsedUrl = tryParseUrl(url)
+  if (parsedUrl === undefined) {
+    return
+  }
   const pathname = parsedUrl.pathname
   const segments = pathname.split('/')
   for (const segment of segments) {
@@ -48,7 +65,10 @@ export function extractEpId(url: string): number | undefined {
 }
 
 export function extractSeasonId(url: string): number | undefined {
-  const parsedUrl = new URL(url)
+  const parsedUrl = tryParseUrl(url)
+  if (parsedUrl === undefined) {
+    return
+  }
   const pathname = parsedUrl.pathname
   const segments = pathname.split('/')
   for (const segment of segments) {
@@ -63,7 +83,10 @@ export function extractSeasonId(url: string): number | undefined {
 }
 
 export function extractUid(url: string): number | undefined {
-  const parsedUrl = new URL(url)
+  const parsedUrl = tryParseUrl(url)
+  if (parsedUrl === undefined) {
+    return
+  }
   if (parsedUrl.hostname === 'space.bilibili.com') {
     const segments = parsedUrl.pathname.split('/')
     const uidSegment = segments[1]
@@ -75,7 +98,10 @@ export function extractUid(url: string): number | undefined {
 }
 
 export function extractMediaListId(url: string): number | undefined {
-  const parsedUrl = new URL(url)
+  const parsedUrl = tryParseUrl(url)
+  if (parsedUrl === undefined) {
+    return
+  }
   const params = new URLSearchParams(parsedUrl.search)
   const fid = params.get('fid')
   if (fid !== null) {
@@ -231,6 +257,9 @@ export function useEpisodeCard(
 }
 
 export function ensureHttps(url: string): string {
+  if (url.startsWith('//')) {
+    return `https:${url}`
+  }
   if (url.startsWith('http://')) {
     return url.replace('http://', 'https://')
   }

@@ -23,7 +23,7 @@ use crate::{
         },
     },
     events::DownloadEvent,
-    extensions::AppHandleExt,
+    extensions::{AppHandleExt, EyreReportToMessage},
     plugin::hook_context::{
         AfterPrepareContext, BeforeVideoProcessContext, HookContext, OnCompletedContext,
     },
@@ -212,6 +212,7 @@ impl DownloadProgress {
         .emit(app);
 
         self.prepare(app).await.wrap_err("准备下载失败")?;
+        let prepared_at = std::time::Instant::now();
 
         let progress_before_hook = self.clone();
         app.get_plugin_manager()
@@ -230,21 +231,21 @@ impl DownloadProgress {
         let mut player_info = None;
         let mut episode_info = None;
 
-        if !self.video_task.is_completed() && self.video_task.content_length != 0 {
-            self.video_task
-                .process(download_task, self)
-                .await
-                .wrap_err("下载视频文件失败")?;
-            tracing::debug!("视频下载任务完成");
+        if let Err(err) = self.download_media(download_task).await {
+            if prepared_at.elapsed() >= std::time::Duration::from_secs(600) {
+                tracing::warn!(
+                    err_title = "媒体下载失败且链接已获取超过10分钟，尝试刷新链接后断点续传",
+                    message = err.to_message()
+                );
+                *self = download_task.progress.read().clone();
+                self.prepare(app).await.wrap_err("刷新下载链接失败")?;
+                download_task.update_progress(|p| *p = self.clone());
+                self.download_media(download_task).await?;
+            } else {
+                return Err(err);
+            }
         }
-
-        if !self.audio_task.is_completed() && self.audio_task.content_length != 0 {
-            self.audio_task
-                .process(download_task, self)
-                .await
-                .wrap_err("下载音频文件失败")?;
-            tracing::debug!("音频下载任务完成");
-        }
+        *self = download_task.progress.read().clone();
 
         let progress_before_hook = self.clone();
         app.get_plugin_manager()
@@ -320,6 +321,7 @@ impl DownloadProgress {
             download_task.update_progress(|p| p.completed_ts = Some(completed_ts));
         }
 
+        *self = download_task.progress.read().clone();
         let progress_before_hook = self.clone();
         app.get_plugin_manager()
             .run_hook(HookContext::OnCompleted(OnCompletedContext::new(self)))
@@ -328,6 +330,33 @@ impl DownloadProgress {
             download_task.update_progress(|p| *p = self.clone());
         }
 
+        Ok(())
+    }
+
+    async fn download_media(&self, download_task: &Arc<DownloadTask>) -> eyre::Result<()> {
+        let need_video = !self.video_task.is_completed() && self.video_task.content_length != 0;
+        let need_audio = !self.audio_task.is_completed() && self.audio_task.content_length != 0;
+        let video_fut = async {
+            if need_video {
+                self.video_task
+                    .process(download_task, self)
+                    .await
+                    .wrap_err("下载视频文件失败")?;
+                tracing::debug!("视频下载任务完成");
+            }
+            Ok::<(), eyre::Report>(())
+        };
+        let audio_fut = async {
+            if need_audio {
+                self.audio_task
+                    .process(download_task, self)
+                    .await
+                    .wrap_err("下载音频文件失败")?;
+                tracing::debug!("音频下载任务完成");
+            }
+            Ok::<(), eyre::Report>(())
+        };
+        tokio::try_join!(video_fut, audio_fut)?;
         Ok(())
     }
 
@@ -346,6 +375,8 @@ impl DownloadProgress {
         }
 
         let bili_client = app.get_bili_client();
+        let need_video_prepare = video_selected && !video_completed;
+        let need_audio_prepare = audio_selected && !audio_completed;
 
         match self.episode_type {
             EpisodeType::Normal => {
@@ -359,15 +390,19 @@ impl DownloadProgress {
 
                 self.is_preview = !media_url.durl.is_empty() && media_url.dash.video.is_empty();
 
-                if video_selected && !video_completed {
-                    // 如果视频被选中且未完成，则准备视频任务
-                    self.video_task.prepare_normal(app, &media_url).await?;
-                }
-
-                if audio_selected && !audio_completed {
-                    // 如果音频被选中且未完成，则准备音频任务
-                    self.audio_task.prepare_normal(app, &media_url).await;
-                }
+                let video_fut = async {
+                    if need_video_prepare {
+                        self.video_task.prepare_normal(app, &media_url).await?;
+                    }
+                    Ok::<(), eyre::Report>(())
+                };
+                let audio_fut = async {
+                    if need_audio_prepare {
+                        self.audio_task.prepare_normal(app, &media_url).await?;
+                    }
+                    Ok::<(), eyre::Report>(())
+                };
+                tokio::try_join!(video_fut, audio_fut)?;
             }
             EpisodeType::Bangumi => {
                 let media_url = bili_client
@@ -377,15 +412,19 @@ impl DownloadProgress {
 
                 self.is_preview = media_url.is_preview != 0;
 
-                if video_selected && !video_completed {
-                    // 如果视频被选中且未完成，则准备视频任务
-                    self.video_task.prepare_bangumi(app, &media_url).await?;
-                }
-
-                if audio_selected && !audio_completed {
-                    // 如果音频被选中且未完成，则准备音频任务
-                    self.audio_task.prepare_bangumi(app, &media_url).await;
-                }
+                let video_fut = async {
+                    if need_video_prepare {
+                        self.video_task.prepare_bangumi(app, &media_url).await?;
+                    }
+                    Ok::<(), eyre::Report>(())
+                };
+                let audio_fut = async {
+                    if need_audio_prepare {
+                        self.audio_task.prepare_bangumi(app, &media_url).await?;
+                    }
+                    Ok::<(), eyre::Report>(())
+                };
+                tokio::try_join!(video_fut, audio_fut)?;
             }
             EpisodeType::Cheese => {
                 let Some(ep_id) = self.ep_id else {
@@ -399,15 +438,19 @@ impl DownloadProgress {
                 self.is_drm = media_url.is_drm;
                 self.is_preview = media_url.is_preview != 0;
 
-                if video_selected && !video_completed {
-                    // 如果视频被选中且未完成，则准备视频任务
-                    self.video_task.prepare_cheese(app, &media_url).await?;
-                }
-
-                if audio_selected && !audio_completed {
-                    // 如果音频被选中且未完成，则准备音频任务
-                    self.audio_task.prepare_cheese(app, &media_url).await;
-                }
+                let video_fut = async {
+                    if need_video_prepare {
+                        self.video_task.prepare_cheese(app, &media_url).await?;
+                    }
+                    Ok::<(), eyre::Report>(())
+                };
+                let audio_fut = async {
+                    if need_audio_prepare {
+                        self.audio_task.prepare_cheese(app, &media_url).await?;
+                    }
+                    Ok::<(), eyre::Report>(())
+                };
+                tokio::try_join!(video_fut, audio_fut)?;
             }
         }
 
@@ -456,8 +499,7 @@ impl DownloadProgress {
 
     #[instrument(level = "error", skip_all)]
     pub fn save(&self, app: &AppHandle, allow_create: bool) -> eyre::Result<()> {
-        let progress = self.clone();
-        let file_name = format!("{}.json", progress.task_id);
+        let file_name = format!("{}.json", self.task_id);
 
         let app_data_dir = app.path().app_data_dir()?;
         let tasks_dir = app_data_dir.join(".下载任务");
@@ -468,8 +510,8 @@ impl DownloadProgress {
             return Ok(());
         }
 
-        let progress_json = serde_json::to_string(&progress)?;
-        std::fs::write(save_path, progress_json)?;
+        let progress_json = serde_json::to_string(self)?;
+        crate::utils::write_file_atomic(&save_path, progress_json.as_bytes())?;
 
         Ok(())
     }
@@ -791,6 +833,7 @@ impl Tasks {
         let video = VideoTask {
             selected: config.download_video,
             url: String::new(),
+            backup_urls: Vec::new(),
             video_quality: VideoQuality::Unknown,
             codec_type: CodecType::Unknown,
             content_length: 0,
@@ -802,6 +845,7 @@ impl Tasks {
         let audio = AudioTask {
             selected: config.download_audio,
             url: String::new(),
+            backup_urls: Vec::new(),
             audio_quality: AudioQuality::Unknown,
             content_length: 0,
             chunks: Vec::new(),

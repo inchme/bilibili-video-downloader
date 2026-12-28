@@ -1,5 +1,5 @@
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     path::PathBuf,
     sync::{
         Arc,
@@ -9,10 +9,10 @@ use std::{
 };
 
 use eyre::{WrapErr, eyre};
-use parking_lot::RwLock;
+use parking_lot::{Mutex, RwLock};
 use tauri::{AppHandle, Manager};
 use tauri_specta::Event;
-use tokio::sync::Semaphore;
+use tokio::sync::Notify;
 use tracing::instrument;
 
 use crate::{
@@ -26,13 +26,83 @@ use crate::{
 
 use super::{
     download_progress::DownloadProgress, download_task::DownloadTask,
-    download_task_state::DownloadTaskState,
+    download_task_state::DownloadTaskState, episode_type::EpisodeType,
 };
+
+struct LimiterState {
+    limit: usize,
+    in_use: usize,
+}
+
+pub struct DynamicLimiter {
+    state: Mutex<LimiterState>,
+    notify: Notify,
+}
+
+impl DynamicLimiter {
+    pub fn new(limit: usize) -> Arc<Self> {
+        Arc::new(Self {
+            state: Mutex::new(LimiterState {
+                limit: limit.max(1),
+                in_use: 0,
+            }),
+            notify: Notify::new(),
+        })
+    }
+
+    pub async fn acquire(self: &Arc<Self>) -> DynamicPermit {
+        loop {
+            let notified = self.notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            {
+                let mut state = self.state.lock();
+                if state.in_use < state.limit {
+                    state.in_use += 1;
+                    return DynamicPermit {
+                        limiter: Arc::clone(self),
+                    };
+                }
+            }
+            notified.await;
+        }
+    }
+
+    pub fn set_limit(&self, new_limit: usize) {
+        {
+            let mut state = self.state.lock();
+            state.limit = new_limit.max(1);
+        }
+        self.notify.notify_waiters();
+    }
+
+    pub fn limit(&self) -> usize {
+        self.state.lock().limit
+    }
+
+    pub fn in_use(&self) -> usize {
+        self.state.lock().in_use
+    }
+}
+
+pub struct DynamicPermit {
+    limiter: Arc<DynamicLimiter>,
+}
+
+impl Drop for DynamicPermit {
+    fn drop(&mut self) {
+        {
+            let mut state = self.limiter.state.lock();
+            state.in_use = state.in_use.saturating_sub(1);
+        }
+        self.limiter.notify.notify_one();
+    }
+}
 
 pub struct DownloadManager {
     pub app: AppHandle,
-    pub task_sem: Arc<Semaphore>,
-    pub media_chunk_sem: Arc<Semaphore>,
+    pub task_limiter: Arc<DynamicLimiter>,
+    pub media_chunk_limiter: Arc<DynamicLimiter>,
     pub byte_per_sec: Arc<AtomicU64>,
     pub download_tasks: RwLock<HashMap<String, Arc<DownloadTask>>>,
 }
@@ -46,8 +116,8 @@ impl DownloadManager {
 
         let manager = Self {
             app,
-            task_sem: Arc::new(Semaphore::new(task_concurrency)),
-            media_chunk_sem: Arc::new(Semaphore::new(chunk_concurrency)),
+            task_limiter: DynamicLimiter::new(task_concurrency),
+            media_chunk_limiter: DynamicLimiter::new(chunk_concurrency),
             byte_per_sec: Arc::new(AtomicU64::new(0)),
             download_tasks: RwLock::new(HashMap::new()),
         };
@@ -58,6 +128,19 @@ impl DownloadManager {
         ));
 
         manager
+    }
+
+    pub fn update_concurrency(&self, task_concurrency: usize, chunk_concurrency: usize) {
+        self.task_limiter.set_limit(task_concurrency);
+        self.media_chunk_limiter.set_limit(chunk_concurrency);
+    }
+
+    pub fn fair_chunk_limit(&self, is_audio: bool) -> usize {
+        calc_fair_chunk_limit(
+            self.media_chunk_limiter.limit(),
+            self.task_limiter.in_use(),
+            is_audio,
+        )
     }
 
     #[instrument(level = "error", skip_all)]
@@ -76,7 +159,18 @@ impl DownloadManager {
                 continue;
             }
 
-            let progress_json = std::fs::read_to_string(&path)?;
+            let progress_json = match std::fs::read_to_string(&path) {
+                Ok(content) => content,
+                Err(err) => {
+                    tracing::warn!(
+                        path = %path.display(),
+                        err = %err,
+                        "读取下载进度文件失败，跳过并删除损坏文件"
+                    );
+                    let _ = std::fs::remove_file(&path);
+                    continue;
+                }
+            };
 
             let progress: DownloadProgress =
                 if let Ok(progress) = serde_json::from_str(&progress_json) {
@@ -99,10 +193,44 @@ impl DownloadManager {
     }
 
     pub fn create_download_tasks(&self, params: &CreateDownloadTaskParams) {
-        let new_tasks = DownloadTask::from_params(&self.app, params);
-        let mut tasks = self.download_tasks.write();
-        for new_task in new_tasks {
-            tasks.insert(new_task.task_id.clone(), new_task);
+        let progresses = DownloadTask::build_progresses_from_params(&self.app, params);
+        let mut to_start = Vec::new();
+        {
+            let mut tasks = self.download_tasks.write();
+            let mut active_keys: HashSet<(EpisodeType, i64, i64)> = tasks
+                .values()
+                .filter(|t| *t.state_sender.borrow() != DownloadTaskState::Completed)
+                .map(|t| {
+                    let p = t.progress.read();
+                    (p.episode_type, p.aid, p.cid)
+                })
+                .collect();
+
+            for progress in progresses {
+                let key = (progress.episode_type, progress.aid, progress.cid);
+                if should_skip_duplicate_key(&mut active_keys, key) {
+                    tracing::info!(
+                        aid = progress.aid,
+                        cid = progress.cid,
+                        episode_title = progress.episode_title.as_str(),
+                        "跳过已在队列中的重复未完成下载任务"
+                    );
+                    continue;
+                }
+                let task = DownloadTask::new_unspawned(self.app.clone(), progress);
+                tasks.insert(task.task_id.clone(), task.clone());
+                to_start.push(task);
+            }
+        }
+
+        for task in to_start {
+            let save_result = task.progress.read().save(&self.app, true);
+            if let Err(err) = save_result {
+                let err_title = "保存下载进度到文件失败";
+                let message = err.to_message();
+                tracing::error!(err_title, message);
+            }
+            task.spawn_process();
         }
     }
 
@@ -120,6 +248,12 @@ impl DownloadManager {
                 tracing::error!(err_title, message);
                 continue;
             };
+            if !matches!(
+                *task.state_sender.borrow(),
+                DownloadTaskState::Pending | DownloadTaskState::Downloading
+            ) {
+                continue;
+            }
             task.set_state(DownloadTaskState::Paused);
             tracing::debug!("已将ID对应的下载任务状态设置为`Paused`");
         }
@@ -139,6 +273,12 @@ impl DownloadManager {
                 tracing::error!(err_title, message);
                 continue;
             };
+            if !matches!(
+                *task.state_sender.borrow(),
+                DownloadTaskState::Paused | DownloadTaskState::Failed
+            ) {
+                continue;
+            }
             task.set_state(DownloadTaskState::Pending);
             tracing::debug!("已将ID对应的下载任务状态设置为`Pending`");
         }
@@ -158,16 +298,6 @@ impl DownloadManager {
                 tracing::error!(err_title, message);
                 continue;
             };
-            // TODO: 应该先发删除新号再删文件
-            // 因为发信号失败会把任务重新塞回去
-            // 目前先删文件会导致发信号失败时出现 任务还在但文件没了的情况
-            if let Err(err) = self.delete_progress_file(task_id) {
-                let err_title = "删除下载任务失败";
-                let message = err.to_message();
-                tracing::error!(err_title, message);
-                tasks.insert(task_id.clone(), task);
-                continue;
-            }
 
             if let Err(err) = task.delete_sender.send(()).map_err(eyre::Report::from) {
                 let err = err.wrap_err("通知ID对应的下载任务删除失败");
@@ -176,6 +306,12 @@ impl DownloadManager {
                 tracing::error!(err_title, message);
                 tasks.insert(task_id.clone(), task);
                 continue;
+            }
+
+            if let Err(err) = self.delete_progress_file(task_id) {
+                let err_title = "删除下载进度文件失败";
+                let message = err.to_message();
+                tracing::error!(err_title, message);
             }
 
             tracing::debug!("已通知ID对应的下载任务删除");
@@ -282,6 +418,118 @@ impl DownloadManager {
         if task_file.exists() {
             std::fs::remove_file(task_file)?;
         }
+        let tmp_file = task_dir.join(format!("{task_id}.json.tmp"));
+        if tmp_file.exists() {
+            let _ = std::fs::remove_file(tmp_file);
+        }
         Ok(())
+    }
+}
+
+fn should_skip_duplicate_key(
+    active_keys: &mut HashSet<(EpisodeType, i64, i64)>,
+    key: (EpisodeType, i64, i64),
+) -> bool {
+    !active_keys.insert(key)
+}
+
+fn calc_fair_chunk_limit(total_chunks: usize, active_tasks: usize, is_audio: bool) -> usize {
+    let total_chunks = total_chunks.max(1);
+    let active_tasks = active_tasks.max(1);
+    if is_audio {
+        (total_chunks / (active_tasks * 2)).clamp(1, 2)
+    } else {
+        total_chunks.div_ceil(active_tasks).max(2).min(total_chunks)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{collections::HashSet, time::Duration};
+
+    use super::{DynamicLimiter, EpisodeType, calc_fair_chunk_limit, should_skip_duplicate_key};
+
+    #[tokio::test]
+    async fn dynamic_limiter_respects_limit_and_live_increase() {
+        let limiter = DynamicLimiter::new(1);
+        let p1 = limiter.acquire().await;
+        assert_eq!(limiter.in_use(), 1);
+
+        let limiter_clone = limiter.clone();
+        let waiter = tokio::spawn(async move { limiter_clone.acquire().await });
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert!(!waiter.is_finished());
+
+        limiter.set_limit(2);
+        let p2 = tokio::time::timeout(Duration::from_millis(200), waiter)
+            .await
+            .expect("waiter should acquire after limit increase")
+            .expect("waiter task should succeed");
+        assert_eq!(limiter.in_use(), 2);
+
+        drop(p1);
+        drop(p2);
+        assert_eq!(limiter.in_use(), 0);
+    }
+
+    #[tokio::test]
+    async fn dynamic_limiter_handles_live_decrease_and_cancel_safety() {
+        let limiter = DynamicLimiter::new(2);
+        let p1 = limiter.acquire().await;
+        let p2 = limiter.acquire().await;
+        limiter.set_limit(1);
+
+        let cancelled = tokio::select! {
+            _ = limiter.acquire() => false,
+            () = tokio::time::sleep(Duration::from_millis(20)) => true,
+        };
+        assert!(cancelled);
+        assert_eq!(limiter.in_use(), 2);
+
+        // Dropping only one permit leaves in_use == 1 == limit, so acquiring must still wait.
+        drop(p1);
+        let still_blocked = tokio::select! {
+            _ = limiter.acquire() => false,
+            () = tokio::time::sleep(Duration::from_millis(20)) => true,
+        };
+        assert!(still_blocked);
+
+        // Dropping the second permit frees the slot cleanly.
+        drop(p2);
+        let _p3 = tokio::time::timeout(Duration::from_millis(200), limiter.acquire())
+            .await
+            .expect("acquire should succeed once in_use drops below limit");
+        assert_eq!(limiter.in_use(), 1);
+    }
+
+    #[test]
+    fn fair_chunk_limit_balances_video_and_audio_streams() {
+        assert_eq!(calc_fair_chunk_limit(16, 1, false), 16);
+        assert_eq!(calc_fair_chunk_limit(16, 3, false), 6);
+        assert_eq!(calc_fair_chunk_limit(16, 4, false), 4);
+        assert_eq!(calc_fair_chunk_limit(16, 3, true), 2);
+        assert_eq!(calc_fair_chunk_limit(1, 1, false), 1);
+        assert_eq!(calc_fair_chunk_limit(16, 10, true), 1);
+    }
+
+    #[test]
+    fn should_skip_duplicate_key_filters_active_duplicates_only() {
+        let mut active = HashSet::new();
+        assert!(!should_skip_duplicate_key(
+            &mut active,
+            (EpisodeType::Normal, 100, 200)
+        ));
+        assert!(should_skip_duplicate_key(
+            &mut active,
+            (EpisodeType::Normal, 100, 200)
+        ));
+        assert!(!should_skip_duplicate_key(
+            &mut active,
+            (EpisodeType::Normal, 100, 201)
+        ));
+        assert!(!should_skip_duplicate_key(
+            &mut active,
+            (EpisodeType::Bangumi, 100, 200)
+        ));
     }
 }

@@ -24,12 +24,25 @@ struct WeiRespData {
     wbi_img: WbiImgRespData,
 }
 
+const WBI_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(3600);
+
 impl BiliClient {
+    // 尝试为请求参数进行 wbi 签名；签名失败时仅记录日志，保留原参数以便降级请求
+    #[instrument(level = "error", skip_all)]
+    pub async fn try_wbi(&self, params: &mut Vec<(&str, String)>) {
+        if let Err(err) = self.wbi(params).await {
+            tracing::warn!(
+                err_title = "获取wbi签名失败，将尝试不带签名请求",
+                message = format!("{err:?}")
+            );
+        }
+    }
+
     // 为请求参数进行 wbi 签名
     #[instrument(level = "error", skip_all)]
     pub async fn wbi(&self, params: &mut Vec<(&str, String)>) -> eyre::Result<()> {
         let (img_key, sub_key) = self.get_wbi_keys().await.wrap_err("获取wbi keys失败")?;
-        let mixin_key = get_mixin_key((img_key + &sub_key).as_bytes());
+        let mixin_key = get_mixin_key((img_key + &sub_key).as_bytes())?;
 
         let timestamp = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
         // 添加当前时间戳
@@ -50,11 +63,31 @@ impl BiliClient {
 
     #[instrument(level = "error", skip_all)]
     async fn get_wbi_keys(&self) -> eyre::Result<(String, String)> {
+        {
+            let cache = self.wbi_keys_cache.read().await;
+            if let Some((img_key, sub_key, fetched_at)) = cache.as_ref()
+                && fetched_at.elapsed() < WBI_CACHE_TTL
+            {
+                return Ok((img_key.clone(), sub_key.clone()));
+            }
+        }
+
+        let _permit = self.api_sem.acquire().await?;
+        // 获取信号量后二次检查缓存，避免并发请求重复拉取 nav
+        {
+            let cache = self.wbi_keys_cache.read().await;
+            if let Some((img_key, sub_key, fetched_at)) = cache.as_ref()
+                && fetched_at.elapsed() < WBI_CACHE_TTL
+            {
+                return Ok((img_key.clone(), sub_key.clone()));
+            }
+        }
+
         let request = self
             .api_client
             .read()
             .get("https://api.bilibili.com/x/web-interface/nav")
-            .header("Cookie", &self.get_cookie());
+            .header("Cookie", self.get_cookie());
 
         let http_resp = request.send().await?;
         // 检查http响应状态码
@@ -83,17 +116,30 @@ impl BiliClient {
         let sub_filename =
             take_filename(&sub_url).ok_or_eyre(format!("从sub_url中提取文件名失败: {sub_url}"))?;
 
+        *self.wbi_keys_cache.write().await = Some((
+            img_filename.clone(),
+            sub_filename.clone(),
+            std::time::Instant::now(),
+        ));
+
         Ok((img_filename, sub_filename))
+    }
+
+    pub async fn invalidate_wbi_keys_cache(&self) {
+        *self.wbi_keys_cache.write().await = None;
     }
 }
 
 // 对 imgKey 和 subKey 进行字符顺序打乱编码
-fn get_mixin_key(orig: &[u8]) -> String {
-    MIXIN_KEY_ENC_TAB
+fn get_mixin_key(orig: &[u8]) -> eyre::Result<String> {
+    if orig.len() < 64 {
+        return Err(eyre!("wbi key 长度不足: {}", orig.len()));
+    }
+    Ok(MIXIN_KEY_ENC_TAB
         .iter()
         .take(32)
         .map(|&i| orig[i] as char)
-        .collect::<String>()
+        .collect::<String>())
 }
 
 fn get_url_encoded(s: &str) -> String {

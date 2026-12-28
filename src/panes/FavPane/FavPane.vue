@@ -24,6 +24,10 @@ watch(
     }
 
     const favFolders = getFavFoldersResult.data
+    if (favFolders.list.length === 0) {
+      favInfo.value = undefined
+      return
+    }
     const getFavInfoResult = await commands.getFavInfo({ media_list_id: favFolders.list[0].id, pn: 1 })
     if (getFavInfoResult.status === 'error') {
       console.error(getFavInfoResult.error)

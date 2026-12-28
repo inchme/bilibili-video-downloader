@@ -1,7 +1,8 @@
 use std::{
     collections::HashMap,
     fs::{File, OpenOptions},
-    sync::Arc,
+    io::Write,
+    sync::{Arc, atomic::AtomicUsize},
 };
 
 use eyre::{WrapErr, eyre};
@@ -14,10 +15,13 @@ use tokio::task::JoinSet;
 use tracing::{Instrument, instrument};
 
 use crate::{
+    bili_client::expand_with_healthy_upos_mirrors,
     config::FileExistAction,
     downloader::{
-        download_chunk_task::DownloadChunkTask, download_progress::DownloadProgress,
-        download_task::DownloadTask, media_chunk::MediaChunk,
+        download_chunk_task::{DownloadChunkResult, DownloadChunkTask},
+        download_progress::DownloadProgress,
+        download_task::DownloadTask,
+        media_chunk::MediaChunk,
     },
     extensions::{AppHandleExt, EyreReportToMessage},
     types::{
@@ -27,13 +31,17 @@ use crate::{
     utils,
 };
 
-const CHUNK_SIZE: u64 = 2 * 1024 * 1024; // 2MB
+const CHUNK_SIZE: u64 = 4 * 1024 * 1024; // 4MB
+const MAX_CONSECUTIVE_CHUNK_FAILURES: usize = 5;
 
 #[derive(Default, Debug, Clone, PartialEq, Serialize, Deserialize, Type)]
 #[serde(default)]
 pub struct AudioTask {
     pub selected: bool,
     pub url: String,
+    #[serde(skip)]
+    #[specta(skip)]
+    pub backup_urls: Vec<String>,
     pub audio_quality: AudioQuality,
     pub content_length: u64,
     pub chunks: Vec<MediaChunk>,
@@ -42,233 +50,160 @@ pub struct AudioTask {
 }
 
 impl AudioTask {
-    pub async fn prepare_normal(&mut self, app: &AppHandle, media_url: &NormalMediaUrl) {
-        let mut join_set = JoinSet::new();
+    pub async fn prepare_normal(
+        &mut self,
+        app: &AppHandle,
+        media_url: &NormalMediaUrl,
+    ) -> eyre::Result<()> {
+        let mut candidates = Vec::new();
 
         if let Some(medias) = &media_url.dash.audio {
             for media in medias {
-                let app = app.clone();
-                let id = media.id;
-
-                let mut urls = Vec::new();
-                urls.extend_from_slice(&media.backup_url);
+                let mut urls = Vec::with_capacity(media.backup_url.len() + 1);
                 urls.push(media.base_url.clone());
-
-                let get_url_with_content_length_task = async move {
-                    let bili_client = app.get_bili_client();
-                    let url_with_content_length =
-                        bili_client.get_url_with_content_length(urls).await;
-                    MediaForPrepare {
-                        id,
-                        url_with_content_length,
-                    }
-                };
-
-                join_set.spawn(get_url_with_content_length_task.in_current_span());
+                urls.extend_from_slice(&media.backup_url);
+                candidates.push(MediaCandidate {
+                    id: media.id,
+                    urls: expand_with_healthy_upos_mirrors(urls),
+                });
             }
         }
 
         if let Some(medias) = &media_url.dash.dolby.audio {
             for media in medias {
-                let app = app.clone();
-                let id = media.id;
-
-                let mut urls = Vec::new();
-                urls.extend_from_slice(&media.backup_url);
+                let mut urls = Vec::with_capacity(media.backup_url.len() + 1);
                 urls.push(media.base_url.clone());
-
-                let get_url_with_content_length_task = async move {
-                    let bili_client = app.get_bili_client();
-                    let url_with_content_length =
-                        bili_client.get_url_with_content_length(urls).await;
-                    MediaForPrepare {
-                        id,
-                        url_with_content_length,
-                    }
-                };
-
-                join_set.spawn(get_url_with_content_length_task.in_current_span());
+                urls.extend_from_slice(&media.backup_url);
+                candidates.push(MediaCandidate {
+                    id: media.id,
+                    urls: expand_with_healthy_upos_mirrors(urls),
+                });
             }
         }
 
         let flac = media_url.dash.flac.as_ref();
         if let Some(media) = flac.and_then(|flac| flac.audio.as_ref()) {
-            let app = app.clone();
-            let id = media.id;
-
-            let mut urls = Vec::new();
-            urls.extend_from_slice(&media.backup_url);
+            let mut urls = Vec::with_capacity(media.backup_url.len() + 1);
             urls.push(media.base_url.clone());
-
-            let get_url_with_content_length_task = async move {
-                let bili_client = app.get_bili_client();
-                let url_with_content_length = bili_client.get_url_with_content_length(urls).await;
-                MediaForPrepare {
-                    id,
-                    url_with_content_length,
-                }
-            };
-
-            join_set.spawn(get_url_with_content_length_task.in_current_span());
+            urls.extend_from_slice(&media.backup_url);
+            candidates.push(MediaCandidate {
+                id: media.id,
+                urls: expand_with_healthy_upos_mirrors(urls),
+            });
         }
 
-        let mut medias: Vec<MediaForPrepare> = Vec::new();
-
-        while let Some(join_result) = join_set.join_next().await {
-            let Ok(media) = join_result else {
-                continue;
-            };
-
-            if !media.url_with_content_length.is_empty() {
-                medias.push(media);
-            }
-        }
-
-        self.prepare(app, &medias);
+        self.prepare_candidates(app, candidates).await
     }
 
-    pub async fn prepare_bangumi(&mut self, app: &AppHandle, media_url: &BangumiMediaUrl) {
+    pub async fn prepare_bangumi(
+        &mut self,
+        app: &AppHandle,
+        media_url: &BangumiMediaUrl,
+    ) -> eyre::Result<()> {
         let Some(dash) = &media_url.dash else {
             // 如果没有音频，则直接返回
             self.completed = true;
-            return;
+            return Ok(());
         };
 
         let Some(medias) = &dash.audio else {
             // 如果没有音频，则直接返回
             self.completed = true;
-            return;
+            return Ok(());
         };
 
         if medias.is_empty() {
             // 如果没有音频，则直接返回
             self.completed = true;
-            return;
+            return Ok(());
         }
 
-        let mut join_set = JoinSet::new();
-
+        let mut candidates = Vec::new();
         for media in medias {
-            let app = app.clone();
-            let id = media.id;
-
-            let mut urls = Vec::new();
-            urls.extend_from_slice(&media.backup_url);
+            let mut urls = Vec::with_capacity(media.backup_url.len() + 1);
             urls.push(media.base_url.clone());
-
-            let get_url_with_content_length_task = async move {
-                let bili_client = app.get_bili_client();
-                let url_with_content_length = bili_client.get_url_with_content_length(urls).await;
-                MediaForPrepare {
-                    id,
-                    url_with_content_length,
-                }
-            };
-
-            join_set.spawn(get_url_with_content_length_task.in_current_span());
+            urls.extend_from_slice(&media.backup_url);
+            candidates.push(MediaCandidate {
+                id: media.id,
+                urls: expand_with_healthy_upos_mirrors(urls),
+            });
         }
 
-        let mut medias: Vec<MediaForPrepare> = Vec::new();
-
-        while let Some(join_result) = join_set.join_next().await {
-            let Ok(media) = join_result else {
-                continue;
-            };
-
-            if !media.url_with_content_length.is_empty() {
-                medias.push(media);
-            }
-        }
-
-        self.prepare(app, &medias);
+        self.prepare_candidates(app, candidates).await
     }
 
-    pub async fn prepare_cheese(&mut self, app: &AppHandle, media_url: &CheeseMediaUrl) {
+    pub async fn prepare_cheese(
+        &mut self,
+        app: &AppHandle,
+        media_url: &CheeseMediaUrl,
+    ) -> eyre::Result<()> {
         let Some(dash) = &media_url.dash else {
             // 如果没有音频，则直接返回
             self.completed = true;
-            return;
+            return Ok(());
         };
 
         let Some(medias) = &dash.audio else {
             // 如果没有音频，则直接返回
             self.completed = true;
-            return;
+            return Ok(());
         };
 
         if medias.is_empty() {
             // 如果没有音频，则直接返回
             self.completed = true;
-            return;
+            return Ok(());
         }
 
-        let mut join_set = JoinSet::new();
-
+        let mut candidates = Vec::new();
         for media in medias {
-            let app = app.clone();
-            let id = media.id;
-
-            let mut urls = Vec::new();
-            urls.extend_from_slice(&media.backup_url);
+            let mut urls = Vec::with_capacity(media.backup_url.len() + 1);
             urls.push(media.base_url.clone());
-
-            let get_url_with_content_length_task = async move {
-                let bili_client = app.get_bili_client();
-                let url_with_content_length = bili_client.get_url_with_content_length(urls).await;
-                MediaForPrepare {
-                    id,
-                    url_with_content_length,
-                }
-            };
-
-            join_set.spawn(get_url_with_content_length_task.in_current_span());
+            urls.extend_from_slice(&media.backup_url);
+            candidates.push(MediaCandidate {
+                id: media.id,
+                urls: expand_with_healthy_upos_mirrors(urls),
+            });
         }
 
-        let mut medias: Vec<MediaForPrepare> = Vec::new();
+        self.prepare_candidates(app, candidates).await
+    }
 
-        while let Some(join_result) = join_set.join_next().await {
-            let Ok(media) = join_result else {
-                continue;
-            };
+    async fn prepare_candidates(
+        &mut self,
+        app: &AppHandle,
+        mut candidates: Vec<MediaCandidate>,
+    ) -> eyre::Result<()> {
+        candidates.retain(|c| !c.urls.is_empty());
+        if candidates.is_empty() {
+            self.completed = true;
+            return Ok(());
+        }
 
-            if !media.url_with_content_length.is_empty() {
-                medias.push(media);
+        let prefer_exact = self.audio_quality != AudioQuality::Unknown;
+        sort_candidates_by_priority(app, self, prefer_exact, &mut candidates);
+
+        let bili_client = app.get_bili_client();
+        let mut selected = None;
+        for candidate in candidates {
+            if let Some(probed) = bili_client.probe_media_urls(candidate.urls).await {
+                selected = Some((
+                    candidate.id,
+                    probed.primary_url,
+                    probed.backup_urls,
+                    probed.content_length,
+                ));
+                break;
             }
         }
 
-        self.prepare(app, &medias);
-    }
-
-    fn prepare(&mut self, app: &AppHandle, medias: &[MediaForPrepare]) {
-        if medias.is_empty() {
-            self.completed = true;
-            return;
-        }
-
-        // 如果`audio_quality`为`Unknown`，则更倾向于使用优先级选择
-        let prefer_select_by_priority = self.audio_quality == AudioQuality::Unknown;
-
-        let selected_media = if prefer_select_by_priority {
-            select_media_by_priority(app, medias)
-        } else {
-            select_exact_match_media(self, medias).or_else(|| select_media_by_priority(app, medias))
+        let Some((id, primary_url, backup_urls, content_length)) = selected else {
+            return Err(eyre!("获取音频地址失败，没有可用的音频流"));
         };
 
-        let Some(media) = selected_media else {
-            self.completed = true;
-            return;
-        };
-
-        self.audio_quality = media.id.into();
-
-        let (url, content_length) = media
-            .url_with_content_length
-            .iter()
-            .find(|(url, _)| url.starts_with("https://upos-"))
-            .unwrap_or(&media.url_with_content_length[0])
-            .clone();
-
-        self.url = url;
+        self.audio_quality = id.into();
+        self.url = primary_url;
+        self.backup_urls = backup_urls;
 
         if self.content_length != content_length {
             let chunk_count = content_length.div_ceil(CHUNK_SIZE);
@@ -288,6 +223,8 @@ impl AudioTask {
             self.content_length = content_length;
             self.chunks = chunks;
         }
+
+        Ok(())
     }
 
     pub fn mark_uncompleted(&mut self) {
@@ -310,7 +247,7 @@ impl AudioTask {
         progress: &DownloadProgress,
     ) -> eyre::Result<()> {
         let (episode_dir, filename) = (&progress.episode_dir, &progress.filename);
-        let audio_task = progress.audio_task.clone();
+        let mut audio_task = download_task.progress.read().audio_task.clone();
 
         let m4a_path = episode_dir.join(format!("{filename}.m4a"));
         let file_exist_action = download_task.app.get_config().read().file_exist_action;
@@ -339,55 +276,111 @@ impl AudioTask {
                 .write(true)
                 .open(&temp_file_path)?
         } else {
-            // 如果临时文件不能重用，则创建个新的
+            // 如果临时文件不能重用，则创建个新的并重置分片完成状态
             let file = File::create(&temp_file_path)?;
             file.allocate(audio_task.content_length)?;
+            if audio_task.chunks.iter().any(|c| c.completed) {
+                audio_task
+                    .chunks
+                    .iter_mut()
+                    .for_each(|c| c.completed = false);
+                download_task.update_progress(|p| {
+                    p.audio_task
+                        .chunks
+                        .iter_mut()
+                        .for_each(|c| c.completed = false);
+                });
+            }
             file
         };
         let file = Arc::new(Mutex::new(file));
 
+        let mut raw_urls = Vec::with_capacity(audio_task.backup_urls.len() + 1);
+        raw_urls.push(audio_task.url.clone());
+        raw_urls.extend(audio_task.backup_urls.iter().cloned());
+        let candidate_urls = expand_with_healthy_upos_mirrors(raw_urls);
+        let preferred_url_index = Arc::new(AtomicUsize::new(0));
+
         let chunk_count = audio_task.chunks.len();
+        let mut pending_chunks = audio_task
+            .chunks
+            .iter()
+            .enumerate()
+            .filter(|(_, chunk)| !chunk.completed)
+            .map(|(chunk_index, chunk)| (chunk_index, chunk.start, chunk.end));
 
         let mut join_set = JoinSet::new();
-        for (chunk_index, chunk) in audio_task.chunks.iter().enumerate() {
-            if chunk.completed {
-                continue;
+        let download_manager = download_task.app.get_download_manager();
+        let mut consecutive_failures = 0usize;
+        loop {
+            let window = download_manager.fair_chunk_limit(true);
+            while join_set.len() < window {
+                let Some((chunk_index, start, end)) = pending_chunks.next() else {
+                    break;
+                };
+
+                let download_chunk_task = DownloadChunkTask {
+                    download_task: download_task.clone(),
+                    start,
+                    end,
+                    urls: candidate_urls.clone(),
+                    preferred_url_index: Arc::clone(&preferred_url_index),
+                    file: file.clone(),
+                    chunk_index,
+                };
+
+                let chunk_order = chunk_index + 1;
+                let chunk_task = async move {
+                    download_chunk_task.process().await.wrap_err(format!(
+                        "分片`{chunk_order}/{chunk_count}`下载失败({start}-{end})"
+                    ))
+                };
+                join_set.spawn(chunk_task.in_current_span());
             }
 
-            let (start, end) = (chunk.start, chunk.end);
-
-            let download_chunk_task = DownloadChunkTask {
-                download_task: download_task.clone(),
-                start,
-                end,
-                url: audio_task.url.clone(),
-                file: file.clone(),
-                chunk_index,
+            let Some(join_result) = join_set.join_next().await else {
+                break;
             };
-
-            let chunk_order = chunk_index + 1;
-            let chunk_task = async move {
-                download_chunk_task.process().await.wrap_err(format!(
-                    "分片`{chunk_order}/{chunk_count}`下载失败({start}-{end})"
-                ))
-            };
-            join_set.spawn(chunk_task.in_current_span());
-        }
-
-        while let Some(join_result) = join_set.join_next().await {
             let Ok(download_audio_result) = join_result else {
                 continue;
             };
 
             match download_audio_result {
-                Ok(i) => download_task.update_progress(|p| p.audio_task.chunks[i].completed = true),
+                Ok(DownloadChunkResult::Downloaded(i)) => {
+                    consecutive_failures = 0;
+                    download_task
+                        .update_chunk_progress(|p| p.audio_task.chunks[i].completed = true);
+                }
+                Ok(DownloadChunkResult::Interrupted) => {
+                    join_set.abort_all();
+                    break;
+                }
                 Err(err) => {
                     let err_title = "音频的一个分片下载失败";
                     let message = err.to_message();
                     tracing::error!(err_title, message);
+                    consecutive_failures += 1;
+                    if consecutive_failures >= MAX_CONSECUTIVE_CHUNK_FAILURES {
+                        tracing::error!(
+                            err_title = "连续多个音频分片下载失败，提前中止当前流",
+                            consecutive_failures
+                        );
+                        join_set.abort_all();
+                        break;
+                    }
                 }
             }
         }
+
+        while join_set.join_next().await.is_some() {}
+
+        download_task.flush_progress();
+
+        // 确保写入已刷新并释放文件句柄后再做完整性校验与重命名
+        {
+            file.lock().flush()?;
+        }
+        drop(file);
 
         let download_completed = download_task
             .progress
@@ -434,27 +427,17 @@ impl AudioTask {
 }
 
 #[derive(Debug, Clone)]
-struct MediaForPrepare {
+struct MediaCandidate {
     pub id: i64,
-    pub url_with_content_length: Vec<(String, u64)>,
+    pub urls: Vec<String>,
 }
 
-fn select_exact_match_media(
-    audio_task: &AudioTask,
-    medias: &[MediaForPrepare],
-) -> Option<MediaForPrepare> {
-    let media = medias.iter().find(|m| {
-        let quality: AudioQuality = m.id.into();
-        quality == audio_task.audio_quality
-    });
-
-    media.cloned()
-}
-
-fn select_media_by_priority(
+fn sort_candidates_by_priority(
     app: &AppHandle,
-    medias: &[MediaForPrepare],
-) -> Option<MediaForPrepare> {
+    audio_task: &AudioTask,
+    prefer_exact: bool,
+    candidates: &mut [MediaCandidate],
+) {
     let quality_priority = app.get_config().read().audio_quality_priority.clone();
 
     let priority_map: HashMap<&AudioQuality, usize> = quality_priority
@@ -463,10 +446,10 @@ fn select_media_by_priority(
         .map(|(index, quality)| (quality, index))
         .collect();
 
-    let media = medias.iter().min_by_key(|media| {
+    candidates.sort_by_key(|media| {
         let quality: AudioQuality = media.id.into();
-        priority_map.get(&quality).unwrap_or(&usize::MAX)
+        let exact_rank = u8::from(!(prefer_exact && quality == audio_task.audio_quality));
+        let quality_index = priority_map.get(&quality).copied().unwrap_or(usize::MAX);
+        (exact_rank, quality_index)
     });
-
-    media.cloned()
 }

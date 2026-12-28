@@ -77,7 +77,13 @@ impl<'a> AfterPrepareContext<'a> {
     fn apply_payload(&mut self, payload: AfterPreparePayloadV1) -> eyre::Result<()> {
         validate_task_id_unchanged(self.progress, &payload.progress)?;
 
-        let next_progress = api_to_host_progress(payload.progress)?;
+        let mut next_progress = api_to_host_progress(payload.progress)?;
+        if next_progress.video_task.url == self.progress.video_task.url {
+            next_progress.video_task.backup_urls = self.progress.video_task.backup_urls.clone();
+        }
+        if next_progress.audio_task.url == self.progress.audio_task.url {
+            next_progress.audio_task.backup_urls = self.progress.audio_task.backup_urls.clone();
+        }
 
         *self.progress = next_progress;
 

@@ -2,13 +2,15 @@
 import { ref, watchEffect, computed, nextTick, DeepReadonly, watch, useTemplateRef } from 'vue'
 import { PartialSelectionOptions, SelectionArea, SelectionEvent } from '@viselect/vue'
 import { commands } from '../../../bindings.ts'
-import { DropdownOption, NDropdown, NIcon } from 'naive-ui'
+import { DropdownOption, NButton, NDropdown, NIcon, NInput, useDialog } from 'naive-ui'
 import { PhChecks, PhTrash, PhArrowClockwise } from '@phosphor-icons/vue'
 import { useStore } from '../../../store.ts'
 import DownloadProgress from './DownloadProgress.vue'
 import { ProgressData } from '../DownloadPane.vue'
 
 const store = useStore()
+const dialog = useDialog()
+const searchKeyword = ref<string>('')
 
 const selectionOptions: PartialSelectionOptions = {
   selectables: '.selectable',
@@ -25,10 +27,42 @@ const completedProgresses = computed<[string, DeepReadonly<ProgressData>][]>(() 
     .sort((a, b) => (b[1].completed_ts ?? 0) - (a[1].completed_ts ?? 0)),
 )
 
+const filteredProgresses = computed<[string, DeepReadonly<ProgressData>][]>(() => {
+  const keyword = searchKeyword.value.trim().toLowerCase()
+  if (keyword === '') {
+    return completedProgresses.value
+  }
+  return completedProgresses.value.filter(
+    ([, p]) =>
+      p.episode_title.toLowerCase().includes(keyword) ||
+      p.collection_title.toLowerCase().includes(keyword) ||
+      (p.part_title ?? '').toLowerCase().includes(keyword) ||
+      (p.bvid ?? '').toLowerCase().includes(keyword),
+  )
+})
+
+function clearCompletedTasks() {
+  if (completedProgresses.value.length === 0) {
+    return
+  }
+  dialog.warning({
+    title: '清空已完成记录',
+    content: `确定要清空全部 ${completedProgresses.value.length} 条已完成记录吗？仅清空下载记录，不会删除已下载的本地文件。`,
+    positiveText: '确定清空',
+    negativeText: '取消',
+    onPositiveClick: () => {
+      commands.deleteDownloadTasks(completedProgresses.value.map(([taskId]) => taskId))
+    },
+  })
+}
+
 const PAGE_SIZE = 20
 const currentPage = ref<number>(1)
 const pageCount = computed<number>(() => {
-  return Math.ceil(completedProgresses.value.length / PAGE_SIZE)
+  return Math.max(1, Math.ceil(filteredProgresses.value.length / PAGE_SIZE))
+})
+watch(searchKeyword, () => {
+  currentPage.value = 1
 })
 watchEffect(() => {
   if (currentPage.value > pageCount.value) {
@@ -39,14 +73,14 @@ watchEffect(() => {
 const currentPageProgresses = computed<[string, DeepReadonly<ProgressData>][]>(() => {
   const start = (currentPage.value - 1) * PAGE_SIZE
   const end = start + PAGE_SIZE
-  return completedProgresses.value.slice(start, end)
+  return filteredProgresses.value.slice(start, end)
 })
 
 watchEffect(() => {
-  // 保证selectedIds中的任务ID都在completedProgresses中
-  const completedIds = new Set(completedProgresses.value.map(([taskId]) => taskId))
+  // 保证selectedIds中的任务ID都在filteredProgresses中，避免误操作被筛选隐藏的任务
+  const filteredIds = new Set(filteredProgresses.value.map(([taskId]) => taskId))
   for (const taskId of selectedIds.value) {
-    if (!completedIds.has(taskId)) {
+    if (!filteredIds.has(taskId)) {
       selectedIds.value.delete(taskId)
     }
   }
@@ -94,7 +128,7 @@ function useDropdown() {
       ),
       props: {
         onClick: () => {
-          completedProgresses.value.forEach(([taskId]) => selectedIds.value.add(taskId))
+          filteredProgresses.value.forEach(([taskId]) => selectedIds.value.add(taskId))
           dropdownShowing.value = false
         },
       },
@@ -109,7 +143,9 @@ function useDropdown() {
       ),
       props: {
         onClick: () => {
-          commands.restartDownloadTasks(Array.from(selectedIds.value))
+          if (selectedIds.value.size > 0) {
+            commands.restartDownloadTasks(Array.from(selectedIds.value))
+          }
           dropdownShowing.value = false
         },
       },
@@ -124,7 +160,9 @@ function useDropdown() {
       ),
       props: {
         onClick: () => {
-          commands.deleteDownloadTasks(Array.from(selectedIds.value).reverse())
+          if (selectedIds.value.size > 0) {
+            commands.deleteDownloadTasks(Array.from(selectedIds.value).reverse())
+          }
           dropdownShowing.value = false
         },
       },
@@ -155,11 +193,19 @@ defineExpose({
 </script>
 
 <template>
-  <div class="h-full flex flex-col overflow-auto">
-    <SelectionArea ref="selectionAreaRef" :options="selectionOptions" @move="updateSelectedIds" @start="unselectAll" />
-    <div class="completed-progresses-selection-container h-full flex flex-col px-2" @contextmenu="showDropdown">
-      <div class="animate-pulse text-violet">左键拖动进行框选，右键打开菜单</div>
+  <div class="h-full flex flex-col overflow-hidden">
+    <div class="flex items-center flex-wrap gap-2 px-2 mb-1 flex-shrink-0">
+      <span class="animate-pulse text-violet">左键拖动进行框选，右键打开菜单</span>
+      <div class="ml-auto flex items-center flex-wrap gap-2">
+        <n-input size="tiny" class="w-44" v-model:value="searchKeyword" clearable placeholder="筛选标题/BV..." />
+        <n-button size="tiny" :disabled="completedProgresses.length === 0" @click="clearCompletedTasks">
+          清空记录 ({{ completedProgresses.length }})
+        </n-button>
+      </div>
+    </div>
 
+    <SelectionArea ref="selectionAreaRef" :options="selectionOptions" @move="updateSelectedIds" @start="unselectAll" />
+    <div class="completed-progresses-selection-container flex-1 flex flex-col px-2" @contextmenu="showDropdown">
       <DownloadProgress
         v-for="[taskId, p] in currentPageProgresses"
         :key="taskId"

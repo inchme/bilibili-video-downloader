@@ -121,6 +121,9 @@ watch(
 async function downloadCheckedEpisodes() {
   // 创建下载任务
   const epIdsToDownload = Array.from(checkedIds.value)
+  if (epIdsToDownload.length === 0) {
+    return
+  }
   await commands.createDownloadTasks({
     Cheese: {
       ep_ids: epIdsToDownload,
@@ -130,7 +133,6 @@ async function downloadCheckedEpisodes() {
   // 播放下载动画
   for (const epId of epIdsToDownload) {
     const card = episodeCardRefsMap.value.get(epId)
-    console.log(card)
     if (card !== undefined) {
       card.playDownloadAnimation()
     }

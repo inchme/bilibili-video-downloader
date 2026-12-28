@@ -8,6 +8,7 @@ use tracing::instrument;
 use crate::{
     downloader::{download_progress::DownloadProgress, download_task::DownloadTask},
     extensions::AppHandleExt,
+    utils,
 };
 
 #[derive(Default, Debug, Clone, PartialEq, Serialize, Deserialize, Type)]
@@ -35,9 +36,14 @@ impl CoverTask {
     ) -> eyre::Result<()> {
         let (episode_dir, filename) = (&progress.episode_dir, &progress.filename);
 
+        let Some(cover_url) = utils::normalize_http_url(&progress.cover_task.url) else {
+            download_task.update_progress(|p| p.cover_task.completed = true);
+            return Ok(());
+        };
+
         let bili_client = download_task.app.get_bili_client();
         let (cover_data, ext) = bili_client
-            .get_cover_data_and_ext(&progress.cover_task.url)
+            .get_cover_data_and_ext(&cover_url)
             .await
             .wrap_err("获取封面失败")?;
 

@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { commands, DeviceType, HistoryDetail, HistoryInfo } from '../../../bindings.ts'
-import { computed, inject, ref, useTemplateRef, watch } from 'vue'
+import { computed, inject, onUnmounted, ref, useTemplateRef, watch } from 'vue'
 import { searchPaneRefKey } from '../../../injection_keys.ts'
 import HistoryCard from './HistoryCard.vue'
 import { useEpisodeDropdown, useEpisodeSelection } from '../../../utils.tsx'
@@ -18,14 +18,20 @@ import {
   NSelect,
   NTab,
   NTabs,
+  useMessage,
 } from 'naive-ui'
 
 const historyInfo = defineModel<HistoryInfo>('historyInfo', { required: true })
 
+const message = useMessage()
 const searchPaneRef = inject(searchPaneRefKey)
 
 const currentPage = ref<number>(1)
-const pageCount = computed<number>(() => Math.ceil(historyInfo.value.page.total / 20))
+const pageCount = computed<number>(() => Math.max(1, Math.ceil(historyInfo.value.page.total / 20)))
+
+const currentPageDownloadableIds = computed<number[]>(() => {
+  return (historyInfo.value.list ?? []).filter((detail) => detail.badge === '').map((detail) => detail.kid)
+})
 
 const searching = ref<boolean>(false)
 
@@ -43,6 +49,14 @@ let arcMinDuration: number = 0
 let arcMaxDuration: number = 0
 
 const selectedDeviceType = ref<DeviceType>('All')
+
+const downloadingChecked = ref<boolean>(false)
+const cancelBatchDownload = ref<boolean>(false)
+const batchDownloadProgressText = ref<string>('')
+
+onUnmounted(() => {
+  cancelBatchDownload.value = true
+})
 
 watch(durationTabName, () => {
   if (durationTabName.value === 'all') {
@@ -96,31 +110,40 @@ watch(startTimeTabName, () => {
 watch(selectedDeviceType, () => getHistory(1))
 
 async function getHistory(page: number) {
+  const prevPage = currentPage.value
   currentPage.value = page
   searching.value = true
 
-  const result = await commands.getHistoryInfo({
-    pn: page,
-    keyword: searchInput.value,
-    add_time_start: addTimeStart,
-    add_time_end: addTimeEnd,
-    arc_min_duration: arcMinDuration,
-    arc_max_duration: arcMaxDuration,
-    device_type: selectedDeviceType.value,
-  })
-  if (result.status === 'error') {
-    console.error(result.error)
+  try {
+    const result = await commands.getHistoryInfo({
+      pn: page,
+      keyword: searchInput.value,
+      add_time_start: addTimeStart,
+      add_time_end: addTimeEnd,
+      arc_min_duration: arcMinDuration,
+      arc_max_duration: arcMaxDuration,
+      device_type: selectedDeviceType.value,
+    })
+    if (result.status === 'error') {
+      console.error(result.error)
+      currentPage.value = prevPage
+      message.error('获取历史记录失败，请稍后重试')
+      return
+    }
+    historyInfo.value = result.data
+  } finally {
     searching.value = false
-    return
   }
-  historyInfo.value = result.data
-  searching.value = false
 }
 
 const historyCardRefs = useTemplateRef<InstanceType<typeof HistoryCard>[]>('historyCardRefs')
 const historyCardRefsMap = computed<Map<number, InstanceType<typeof HistoryCard>>>(() => {
   const map = new Map<number, InstanceType<typeof HistoryCard>>()
-  historyCardRefs.value?.forEach((card) => map.set(card.historyDetail.kid, card))
+  historyCardRefs.value?.forEach((card) => {
+    if (card !== null) {
+      map.set(card.historyDetail.kid, card)
+    }
+  })
   return map
 })
 
@@ -133,9 +156,16 @@ const selectionAreaRef = useTemplateRef('selectionAreaRef')
 const { selectedIds, updateSelectedIds, unselectAll } = useEpisodeSelection()
 const checkedIds = ref<Set<number>>(new Set())
 
+const allCurrentPageChecked = computed<boolean>(() => {
+  return (
+    currentPageDownloadableIds.value.length > 0 &&
+    currentPageDownloadableIds.value.every((id) => checkedIds.value.has(id))
+  )
+})
+const checkedCount = computed<number>(() => checkedIds.value.size)
+
 watch(historyInfo, () => {
   selectedIds.value.clear()
-  checkedIds.value.clear()
   selectionAreaRef.value?.selection?.clearSelection()
   selectionAreaRef.value?.$el.scrollTo({ top: 0, behavior: 'instant' })
 })
@@ -150,7 +180,7 @@ const { dropdownX, dropdownY, dropdownShowing, dropdownOptions, showDropdown } =
     dropdownShowing.value = false
   },
   () => {
-    historyInfo.value.list?.forEach((detail) => selectedIds.value.add(detail.kid))
+    currentPageDownloadableIds.value.forEach((aid) => selectedIds.value.add(aid))
     dropdownShowing.value = false
   },
 )
@@ -185,27 +215,83 @@ const { downloadEpisode, checkboxChecked, handleCheckboxClick, handleContextMenu
   },
 )
 
-async function downloadNormalEpisode(aid: number) {
+function toggleSelectCurrentPage() {
+  if (currentPageDownloadableIds.value.length === 0) {
+    return
+  }
+  if (allCurrentPageChecked.value) {
+    currentPageDownloadableIds.value.forEach((id) => checkedIds.value.delete(id))
+  } else {
+    currentPageDownloadableIds.value.forEach((id) => checkedIds.value.add(id))
+  }
+}
+
+function clearCheckedIds() {
+  checkedIds.value.clear()
+}
+
+async function downloadNormalEpisode(aid: number): Promise<boolean> {
   // 获取普通视频信息，用于创建下载任务
   const result = await commands.getNormalInfo({ Aid: aid })
   if (result.status === 'error') {
     console.error(result.error)
-    return
+    return false
   }
   // 创建下载任务
   await commands.createDownloadTasks({ Normal: { info: result.data, aid_cid_pairs: [[aid, null]] } })
+  return true
+}
+
+function stopBatchDownload() {
+  cancelBatchDownload.value = true
 }
 
 async function downloadCheckedEpisodes() {
-  for (const aid of checkedIds.value) {
-    // 创建下载任务
-    await downloadNormalEpisode(aid)
-    // 播放下载动画
-    const card = historyCardRefsMap.value.get(aid)
-    if (card !== undefined) {
-      card.playDownloadAnimation()
+  if (downloadingChecked.value || checkedIds.value.size === 0) {
+    return
+  }
+
+  const aids = Array.from(checkedIds.value)
+  downloadingChecked.value = true
+  cancelBatchDownload.value = false
+  batchDownloadProgressText.value = `添加中 0/${aids.length}`
+
+  let successCount = 0
+  let failCount = 0
+  try {
+    for (let i = 0; i < aids.length; i += 1) {
+      if (cancelBatchDownload.value) {
+        break
+      }
+      batchDownloadProgressText.value = `添加中 ${i + 1}/${aids.length}`
+      const aid = aids[i]
+      const ok = await downloadNormalEpisode(aid)
+      if (ok) {
+        successCount += 1
+        checkedIds.value.delete(aid)
+        const card = historyCardRefsMap.value.get(aid)
+        if (card !== undefined) {
+          card.playDownloadAnimation()
+        }
+      } else {
+        failCount += 1
+      }
+      if (i + 1 < aids.length && !cancelBatchDownload.value) {
+        await new Promise((resolve) => setTimeout(resolve, 250))
+      }
     }
-    await new Promise((resolve) => setTimeout(resolve, 200))
+
+    if (cancelBatchDownload.value) {
+      message.warning(`已停止添加：成功 ${successCount} 个，失败 ${failCount} 个`)
+    } else if (failCount > 0) {
+      message.warning(`批量添加完成：成功 ${successCount} 个，失败 ${failCount} 个`)
+    } else {
+      message.success(`已添加 ${successCount} 个视频到下载队列`)
+    }
+  } finally {
+    downloadingChecked.value = false
+    cancelBatchDownload.value = false
+    batchDownloadProgressText.value = ''
   }
 }
 
@@ -294,8 +380,8 @@ function useFavCard(
             <n-tab name="All">全部设备</n-tab>
             <n-tab name="PC">PC</n-tab>
             <n-tab name="Mobile">手机</n-tab>
-            <n-tab name="TV">平板</n-tab>
-            <n-tab name="Pad">TV</n-tab>
+            <n-tab name="TV">TV</n-tab>
+            <n-tab name="Pad">平板</n-tab>
           </n-tabs>
         </div>
       </n-popover>
@@ -348,9 +434,29 @@ function useFavCard(
       </div>
     </div>
 
-    <div class="flex gap-2 m-2 box-border">
+    <div class="flex flex-wrap items-center gap-2 m-2 box-border">
       <n-pagination :page-count="pageCount" :page="currentPage" @update:page="getHistory($event)" />
-      <n-button class="ml-auto" size="small" type="primary" @click="downloadCheckedEpisodes">下载勾选视频</n-button>
+      <div class="ml-auto flex flex-wrap items-center gap-2">
+        <n-button size="small" :disabled="currentPageDownloadableIds.length === 0" @click="toggleSelectCurrentPage">
+          {{ allCurrentPageChecked ? '取消本页' : '全选本页' }}
+        </n-button>
+        <n-button v-if="checkedCount > 0" size="small" :disabled="downloadingChecked" @click="clearCheckedIds">
+          清空({{ checkedCount }})
+        </n-button>
+        <n-button v-if="downloadingChecked" size="small" type="warning" @click="stopBatchDownload">停止添加</n-button>
+        <n-button
+          size="small"
+          type="primary"
+          :disabled="checkedCount === 0 || downloadingChecked"
+          :loading="downloadingChecked"
+          @click="downloadCheckedEpisodes">
+          {{
+            downloadingChecked
+              ? batchDownloadProgressText
+              : `下载勾选视频${checkedCount > 0 ? `(${checkedCount})` : ''}`
+          }}
+        </n-button>
+      </div>
     </div>
 
     <n-dropdown

@@ -1,7 +1,8 @@
 use std::{
     collections::HashMap,
     fs::{File, OpenOptions},
-    sync::Arc,
+    io::Write,
+    sync::{Arc, atomic::AtomicUsize},
 };
 
 use eyre::{OptionExt, WrapErr, eyre};
@@ -14,10 +15,13 @@ use tokio::task::JoinSet;
 use tracing::{Instrument, instrument};
 
 use crate::{
+    bili_client::expand_with_healthy_upos_mirrors,
     config::FileExistAction,
     downloader::{
-        download_chunk_task::DownloadChunkTask, download_progress::DownloadProgress,
-        download_task::DownloadTask, media_chunk::MediaChunk,
+        download_chunk_task::{DownloadChunkResult, DownloadChunkTask},
+        download_progress::DownloadProgress,
+        download_task::DownloadTask,
+        media_chunk::MediaChunk,
     },
     extensions::{AppHandleExt, EyreReportToMessage},
     types::{
@@ -27,13 +31,17 @@ use crate::{
     utils,
 };
 
-const CHUNK_SIZE: u64 = 2 * 1024 * 1024; // 2MB
+const CHUNK_SIZE: u64 = 4 * 1024 * 1024; // 4MB
+const MAX_CONSECUTIVE_CHUNK_FAILURES: usize = 5;
 
 #[derive(Default, Debug, Clone, PartialEq, Serialize, Deserialize, Type)]
 #[serde(default)]
 pub struct VideoTask {
     pub selected: bool,
     pub url: String,
+    #[serde(skip)]
+    #[specta(skip)]
+    pub backup_urls: Vec<String>,
     pub video_quality: VideoQuality,
     pub codec_type: CodecType,
     pub content_length: u64,
@@ -49,67 +57,31 @@ impl VideoTask {
         app: &AppHandle,
         media_url: &NormalMediaUrl,
     ) -> eyre::Result<()> {
-        let mut join_set = JoinSet::new();
+        let mut candidates = Vec::new();
 
         for media in &media_url.dash.video {
-            let app = app.clone();
-            let id = media.id;
-            let codecid = media.codecid;
-
-            let mut urls = Vec::new();
-            urls.extend_from_slice(&media.backup_url);
+            let mut urls = Vec::with_capacity(media.backup_url.len() + 1);
             urls.push(media.base_url.clone());
-
-            let get_url_with_content_length_task = async move {
-                let bili_client = app.get_bili_client();
-                let url_with_content_length = bili_client.get_url_with_content_length(urls).await;
-                MediaForPrepare {
-                    id,
-                    url_with_content_length,
-                    codecid,
-                }
-            };
-
-            join_set.spawn(get_url_with_content_length_task.in_current_span());
+            urls.extend_from_slice(&media.backup_url);
+            candidates.push(MediaCandidate {
+                id: media.id,
+                codecid: media.codecid,
+                urls: expand_with_healthy_upos_mirrors(urls),
+            });
         }
 
         for durl in &media_url.durl {
-            let app = app.clone();
-            let id = media_url.quality;
-            let codecid = media_url.video_codecid;
-
-            let mut urls = Vec::new();
-            urls.extend_from_slice(&durl.backup_url);
+            let mut urls = Vec::with_capacity(durl.backup_url.len() + 1);
             urls.push(durl.url.clone());
-
-            let get_url_with_content_length_task = async move {
-                let bili_client = app.get_bili_client();
-                let url_with_content_length = bili_client.get_url_with_content_length(urls).await;
-                MediaForPrepare {
-                    id,
-                    url_with_content_length,
-                    codecid,
-                }
-            };
-
-            join_set.spawn(get_url_with_content_length_task.in_current_span());
+            urls.extend_from_slice(&durl.backup_url);
+            candidates.push(MediaCandidate {
+                id: media_url.quality,
+                codecid: media_url.video_codecid,
+                urls: expand_with_healthy_upos_mirrors(urls),
+            });
         }
 
-        let mut medias: Vec<MediaForPrepare> = Vec::new();
-
-        while let Some(join_result) = join_set.join_next().await {
-            let Ok(media) = join_result else {
-                continue;
-            };
-
-            if !media.url_with_content_length.is_empty() {
-                medias.push(media);
-            }
-        }
-
-        self.prepare(app, &medias)?;
-
-        Ok(())
+        self.prepare_candidates(app, candidates).await
     }
 
     #[instrument(level = "error", skip_all)]
@@ -118,73 +90,35 @@ impl VideoTask {
         app: &AppHandle,
         media_url: &BangumiMediaUrl,
     ) -> eyre::Result<()> {
-        let mut medias: Vec<MediaForPrepare> = Vec::new();
-
-        let mut join_set = JoinSet::new();
+        let mut candidates = Vec::new();
 
         if let Some(dash) = &media_url.dash {
             for media in &dash.video {
-                let app = app.clone();
-                let id = media.id;
-                let codecid = media.codecid;
-
-                let mut urls = Vec::new();
-                urls.extend_from_slice(&media.backup_url);
+                let mut urls = Vec::with_capacity(media.backup_url.len() + 1);
                 urls.push(media.base_url.clone());
-
-                let get_url_with_content_length_task = async move {
-                    let bili_client = app.get_bili_client();
-                    let url_with_content_length =
-                        bili_client.get_url_with_content_length(urls).await;
-                    MediaForPrepare {
-                        id,
-                        url_with_content_length,
-                        codecid,
-                    }
-                };
-
-                join_set.spawn(get_url_with_content_length_task.in_current_span());
+                urls.extend_from_slice(&media.backup_url);
+                candidates.push(MediaCandidate {
+                    id: media.id,
+                    codecid: media.codecid,
+                    urls: expand_with_healthy_upos_mirrors(urls),
+                });
             }
         }
 
         for durl in &media_url.durls {
             for media in &durl.durl {
-                let app = app.clone();
-                let id = durl.quality;
-                let codecid = media_url.video_codecid;
-
-                let mut urls = Vec::new();
-                urls.extend_from_slice(&media.backup_url);
+                let mut urls = Vec::with_capacity(media.backup_url.len() + 1);
                 urls.push(media.url.clone());
-
-                let get_url_with_content_length_task = async move {
-                    let bili_client = app.get_bili_client();
-                    let url_with_content_length =
-                        bili_client.get_url_with_content_length(urls).await;
-                    MediaForPrepare {
-                        id,
-                        url_with_content_length,
-                        codecid,
-                    }
-                };
-
-                join_set.spawn(get_url_with_content_length_task.in_current_span());
+                urls.extend_from_slice(&media.backup_url);
+                candidates.push(MediaCandidate {
+                    id: durl.quality,
+                    codecid: media_url.video_codecid,
+                    urls: expand_with_healthy_upos_mirrors(urls),
+                });
             }
         }
 
-        while let Some(join_result) = join_set.join_next().await {
-            let Ok(media) = join_result else {
-                continue;
-            };
-
-            if !media.url_with_content_length.is_empty() {
-                medias.push(media);
-            }
-        }
-
-        self.prepare(app, &medias)?;
-
-        Ok(())
+        self.prepare_candidates(app, candidates).await
     }
 
     #[instrument(level = "error", skip_all)]
@@ -193,78 +127,45 @@ impl VideoTask {
         app: &AppHandle,
         media_url: &CheeseMediaUrl,
     ) -> eyre::Result<()> {
-        let mut medias: Vec<MediaForPrepare> = Vec::new();
-
-        let mut join_set = JoinSet::new();
+        let mut candidates = Vec::new();
 
         if let Some(dash) = &media_url.dash {
             for media in &dash.video {
-                let app = app.clone();
-                let id = media.id;
-                let codecid = media.codecid;
-
-                let mut urls = Vec::new();
-                urls.extend_from_slice(&media.backup_url);
+                let mut urls = Vec::with_capacity(media.backup_url.len() + 1);
                 urls.push(media.base_url.clone());
-
-                let get_url_with_content_length_task = async move {
-                    let bili_client = app.get_bili_client();
-                    let url_with_content_length =
-                        bili_client.get_url_with_content_length(urls).await;
-                    MediaForPrepare {
-                        id,
-                        url_with_content_length,
-                        codecid,
-                    }
-                };
-
-                join_set.spawn(get_url_with_content_length_task.in_current_span());
+                urls.extend_from_slice(&media.backup_url);
+                candidates.push(MediaCandidate {
+                    id: media.id,
+                    codecid: media.codecid,
+                    urls: expand_with_healthy_upos_mirrors(urls),
+                });
             }
         }
 
         for durl in &media_url.durls {
             for media in &durl.durl {
-                let app = app.clone();
-                let id = durl.quality;
-                let codecid = media_url.video_codecid;
-
-                let mut urls = Vec::new();
-                urls.extend_from_slice(&media.backup_url);
+                let mut urls = Vec::with_capacity(media.backup_url.len() + 1);
                 urls.push(media.url.clone());
-
-                let get_url_with_content_length_task = async move {
-                    let bili_client = app.get_bili_client();
-                    let url_with_content_length =
-                        bili_client.get_url_with_content_length(urls).await;
-                    MediaForPrepare {
-                        id,
-                        url_with_content_length,
-                        codecid,
-                    }
-                };
-
-                join_set.spawn(get_url_with_content_length_task.in_current_span());
+                urls.extend_from_slice(&media.backup_url);
+                candidates.push(MediaCandidate {
+                    id: durl.quality,
+                    codecid: media_url.video_codecid,
+                    urls: expand_with_healthy_upos_mirrors(urls),
+                });
             }
         }
 
-        while let Some(join_result) = join_set.join_next().await {
-            let Ok(media) = join_result else {
-                continue;
-            };
-
-            if !media.url_with_content_length.is_empty() {
-                medias.push(media);
-            }
-        }
-
-        self.prepare(app, &medias)?;
-
-        Ok(())
+        self.prepare_candidates(app, candidates).await
     }
 
     #[instrument(level = "error", skip_all)]
-    fn prepare(&mut self, app: &AppHandle, medias: &[MediaForPrepare]) -> eyre::Result<()> {
-        if medias.is_empty() {
+    async fn prepare_candidates(
+        &mut self,
+        app: &AppHandle,
+        mut candidates: Vec<MediaCandidate>,
+    ) -> eyre::Result<()> {
+        candidates.retain(|c| !c.urls.is_empty());
+        if candidates.is_empty() {
             return Err(eyre!("获取视频地址失败，medias为空"));
         }
 
@@ -277,28 +178,32 @@ impl VideoTask {
             ));
         }
 
-        // 如果`video_quality`和`codec_type`同时为`Unknown`，则更倾向于使用优先级选择
-        let prefer_select_by_priority = video_quality_is_unknown;
+        let prefer_exact = !video_quality_is_unknown;
+        sort_candidates_by_priority(app, self, prefer_exact, &mut candidates);
 
-        let selected_media = if prefer_select_by_priority {
-            select_media_by_priority(app, medias)
-        } else {
-            select_exact_match_media(self, medias).or_else(|| select_media_by_priority(app, medias))
-        };
+        let bili_client = app.get_bili_client();
+        // 按优先级逐个探测流，命中最高优先级且可用的流即停止，避免一次性并发探测数十个 URL 触发风控
+        let mut selected = None;
+        for candidate in candidates {
+            if let Some(probed) = bili_client.probe_media_urls(candidate.urls).await {
+                selected = Some((
+                    candidate.id,
+                    candidate.codecid,
+                    probed.primary_url,
+                    probed.backup_urls,
+                    probed.content_length,
+                ));
+                break;
+            }
+        }
 
-        let media = selected_media.ok_or_eyre("获取视频地址失败，medias为空")?;
+        let (id, codecid, primary_url, backup_urls, content_length) =
+            selected.ok_or_eyre("获取视频地址失败，没有可用的视频流")?;
 
-        self.video_quality = media.id.into();
-        self.codec_type = media.codecid.into();
-
-        let (url, content_length) = media
-            .url_with_content_length
-            .iter()
-            .find(|(url, _)| url.starts_with("https://upos-"))
-            .unwrap_or(&media.url_with_content_length[0])
-            .clone();
-
-        self.url = url;
+        self.video_quality = id.into();
+        self.codec_type = codecid.into();
+        self.url = primary_url;
+        self.backup_urls = backup_urls;
 
         if self.content_length != content_length {
             let chunk_count = content_length.div_ceil(CHUNK_SIZE);
@@ -342,7 +247,7 @@ impl VideoTask {
         progress: &DownloadProgress,
     ) -> eyre::Result<()> {
         let (episode_dir, filename) = (&progress.episode_dir, &progress.filename);
-        let video_task = download_task.progress.read().video_task.clone();
+        let mut video_task = download_task.progress.read().video_task.clone();
 
         let mp4_path = episode_dir.join(format!("{filename}.mp4"));
         let file_exist_action = download_task.app.get_config().read().file_exist_action;
@@ -371,55 +276,112 @@ impl VideoTask {
                 .write(true)
                 .open(&temp_file_path)?
         } else {
-            // 如果临时文件不能重用，则创建个新的
+            // 如果临时文件不能重用，则创建个新的并重置分片完成状态
             let file = File::create(&temp_file_path)?;
             file.allocate(video_task.content_length)?;
+            if video_task.chunks.iter().any(|c| c.completed) {
+                video_task
+                    .chunks
+                    .iter_mut()
+                    .for_each(|c| c.completed = false);
+                download_task.update_progress(|p| {
+                    p.video_task
+                        .chunks
+                        .iter_mut()
+                        .for_each(|c| c.completed = false);
+                });
+            }
             file
         };
         let file = Arc::new(Mutex::new(file));
 
+        let mut raw_urls = Vec::with_capacity(video_task.backup_urls.len() + 1);
+        raw_urls.push(video_task.url.clone());
+        raw_urls.extend(video_task.backup_urls.iter().cloned());
+        let candidate_urls = expand_with_healthy_upos_mirrors(raw_urls);
+        let preferred_url_index = Arc::new(AtomicUsize::new(0));
+
         let chunk_count = video_task.chunks.len();
+        let mut pending_chunks = video_task
+            .chunks
+            .iter()
+            .enumerate()
+            .filter(|(_, chunk)| !chunk.completed)
+            .map(|(chunk_index, chunk)| (chunk_index, chunk.start, chunk.end));
 
         let mut join_set = JoinSet::new();
-        for (chunk_index, chunk) in video_task.chunks.iter().enumerate() {
-            if chunk.completed {
-                continue;
+        let download_manager = download_task.app.get_download_manager();
+        let mut consecutive_failures = 0usize;
+        loop {
+            let window = download_manager.fair_chunk_limit(false);
+            while join_set.len() < window {
+                let Some((chunk_index, start, end)) = pending_chunks.next() else {
+                    break;
+                };
+
+                let download_chunk_task = DownloadChunkTask {
+                    download_task: download_task.clone(),
+                    start,
+                    end,
+                    urls: candidate_urls.clone(),
+                    preferred_url_index: Arc::clone(&preferred_url_index),
+                    file: file.clone(),
+                    chunk_index,
+                };
+
+                let chunk_order = chunk_index + 1;
+                let chunk_task = async move {
+                    download_chunk_task.process().await.wrap_err(format!(
+                        "分片`{chunk_order}/{chunk_count}`下载失败({start}-{end})"
+                    ))
+                };
+                join_set.spawn(chunk_task.in_current_span());
             }
 
-            let (start, end) = (chunk.start, chunk.end);
-
-            let download_chunk_task = DownloadChunkTask {
-                download_task: download_task.clone(),
-                start,
-                end,
-                url: video_task.url.clone(),
-                file: file.clone(),
-                chunk_index,
+            let Some(join_result) = join_set.join_next().await else {
+                break;
             };
-
-            let chunk_order = chunk_index + 1;
-            let chunk_task = async move {
-                download_chunk_task.process().await.wrap_err(format!(
-                    "分片`{chunk_order}/{chunk_count}`下载失败({start}-{end})"
-                ))
-            };
-            join_set.spawn(chunk_task.in_current_span());
-        }
-
-        while let Some(join_result) = join_set.join_next().await {
             let Ok(download_video_result) = join_result else {
                 continue;
             };
 
             match download_video_result {
-                Ok(i) => download_task.update_progress(|p| p.video_task.chunks[i].completed = true),
+                Ok(DownloadChunkResult::Downloaded(i)) => {
+                    consecutive_failures = 0;
+                    download_task
+                        .update_chunk_progress(|p| p.video_task.chunks[i].completed = true);
+                }
+                Ok(DownloadChunkResult::Interrupted) => {
+                    join_set.abort_all();
+                    break;
+                }
                 Err(err) => {
                     let err_title = "视频的一个分片下载失败";
                     let message = err.to_message();
                     tracing::error!(err_title, message);
+                    consecutive_failures += 1;
+                    if consecutive_failures >= MAX_CONSECUTIVE_CHUNK_FAILURES {
+                        tracing::error!(
+                            err_title = "连续多个视频分片下载失败，提前中止当前流",
+                            consecutive_failures
+                        );
+                        join_set.abort_all();
+                        break;
+                    }
                 }
             }
         }
+
+        while join_set.join_next().await.is_some() {}
+
+        download_task.flush_progress();
+
+        // 确保写入已刷新并释放文件句柄后再做完整性校验与重命名
+        {
+            file.lock().flush()?;
+        }
+        drop(file);
+
         // 检查视频是否已下载完成
         let download_completed = download_task
             .progress
@@ -466,29 +428,18 @@ impl VideoTask {
 }
 
 #[derive(Clone)]
-struct MediaForPrepare {
+struct MediaCandidate {
     pub id: i64,
-    pub url_with_content_length: Vec<(String, u64)>,
     pub codecid: i64,
+    pub urls: Vec<String>,
 }
 
-fn select_exact_match_media(
-    video_task: &VideoTask,
-    medias: &[MediaForPrepare],
-) -> Option<MediaForPrepare> {
-    let media = medias.iter().find(|media| {
-        let quality: VideoQuality = media.id.into();
-        let codec_type: CodecType = media.codecid.into();
-        quality == video_task.video_quality && codec_type == video_task.codec_type
-    });
-
-    media.cloned()
-}
-
-fn select_media_by_priority(
+fn sort_candidates_by_priority(
     app: &AppHandle,
-    medias: &[MediaForPrepare],
-) -> Option<MediaForPrepare> {
+    video_task: &VideoTask,
+    prefer_exact: bool,
+    candidates: &mut [MediaCandidate],
+) {
     let (video_quality_priority, codec_type_priority) = {
         let config = app.get_config().inner().read();
         (
@@ -497,7 +448,7 @@ fn select_media_by_priority(
         )
     };
 
-    // 构建索引表，这是为了在排序时能以 O(1) 查找到优先级，索引越小优先级越高
+    // 构建索引表，索引越小优先级越高
     let video_priority_map: HashMap<&VideoQuality, usize> = video_quality_priority
         .iter()
         .enumerate()
@@ -509,17 +460,22 @@ fn select_media_by_priority(
         .map(|(index, codec_type)| (codec_type, index))
         .collect();
 
-    let media = medias.iter().min_by_key(|media| {
+    candidates.sort_by_key(|media| {
         let quality: VideoQuality = media.id.into();
-        let quality_index = video_priority_map.get(&quality).unwrap_or(&usize::MAX);
-
         let codec_type: CodecType = media.codecid.into();
-        let codec_index = codec_priority_map.get(&codec_type).unwrap_or(&usize::MAX);
-        // Rust 的元组比较机制是从左到右依次比较
-        // 先比较quality_index(主排序键)
-        // 如果quality_index相同，则比较codec_index(次排序键)
-        (quality_index, codec_index)
+        let exact_rank = u8::from(
+            !(prefer_exact
+                && quality == video_task.video_quality
+                && codec_type == video_task.codec_type),
+        );
+        let quality_index = video_priority_map
+            .get(&quality)
+            .copied()
+            .unwrap_or(usize::MAX);
+        let codec_index = codec_priority_map
+            .get(&codec_type)
+            .copied()
+            .unwrap_or(usize::MAX);
+        (exact_rank, quality_index, codec_index)
     });
-
-    media.cloned()
 }

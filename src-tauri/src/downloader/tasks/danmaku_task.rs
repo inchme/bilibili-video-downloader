@@ -80,10 +80,19 @@ impl DanmakuTask {
 
         if danmaku_task.ass_selected {
             let config = download_task.app.get_config().read().danmaku_config.clone();
-            let ass_file = File::create(&ass_path)
-                .wrap_err(format!("创建弹幕ASS文件`{}`失败", ass_path.display()))?;
             let title = filename.clone();
-            xml_to_ass(&xml, ass_file, title, config).wrap_err("将弹幕XML转换为ASS失败")?;
+            let ass_path_clone = ass_path.clone();
+            tauri::async_runtime::spawn_blocking(move || -> eyre::Result<()> {
+                let ass_file = File::create(&ass_path_clone)
+                    .wrap_err(format!("创建弹幕ASS文件`{}`失败", ass_path_clone.display()))?;
+                if let Err(err) = xml_to_ass(&xml, ass_file, title, config) {
+                    let _ = std::fs::remove_file(&ass_path_clone);
+                    return Err(err).wrap_err("将弹幕XML转换为ASS失败");
+                }
+                Ok(())
+            })
+            .await
+            .wrap_err("等待弹幕ASS转换任务失败")??;
         }
 
         if danmaku_task.json_selected {

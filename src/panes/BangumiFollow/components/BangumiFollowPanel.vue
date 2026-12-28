@@ -1,13 +1,14 @@
 <script setup lang="ts">
 import { BangumiFollowInfo, commands, EpInBangumiFollow } from '../../../bindings.ts'
-import { computed, ref, useTemplateRef, watch } from 'vue'
+import { computed, onUnmounted, ref, useTemplateRef, watch } from 'vue'
 import { useStore } from '../../../store.ts'
 import BangumiFollowCard from './BangumiFollowCard.vue'
 import { useEpisodeDropdown, useEpisodeSelection } from '../../../utils.tsx'
 import { PartialSelectionOptions, SelectionArea } from '@viselect/vue'
-import { NButton, NDropdown, NPagination, NSelect, SelectOption } from 'naive-ui'
+import { NButton, NDropdown, NPagination, NSelect, SelectOption, useMessage } from 'naive-ui'
 
 const store = useStore()
+const message = useMessage()
 
 const bangumiFollowInfo = defineModel<BangumiFollowInfo>('bangumiFollowInfo', { required: true })
 
@@ -25,12 +26,19 @@ const selectFollowStatusOptions: SelectOption[] = [
   { label: '看过', value: 3 },
 ]
 
+let lastType = selectedType.value
+let lastFollowStatus = selectedFollowStatus.value
+
 const currentPage = ref<number>(1)
 const pageCount = computed<number>(() => {
   if (bangumiFollowInfo.value === undefined) {
     return 1
   }
-  return Math.ceil(bangumiFollowInfo.value.total / 24)
+  return Math.max(1, Math.ceil(bangumiFollowInfo.value.total / 24))
+})
+
+const currentPageIds = computed<number[]>(() => {
+  return (bangumiFollowInfo.value.list ?? []).map((ep) => ep.season_id)
 })
 
 const bangumiFollowCardRefs = useTemplateRef('bangumiFollowCardRefs')
@@ -53,9 +61,21 @@ const selectionAreaRef = useTemplateRef('selectionAreaRef')
 const { selectedIds, updateSelectedIds, unselectAll } = useEpisodeSelection()
 const checkedIds = ref<Set<number>>(new Set())
 
+const allCurrentPageChecked = computed<boolean>(() => {
+  return currentPageIds.value.length > 0 && currentPageIds.value.every((id) => checkedIds.value.has(id))
+})
+const checkedCount = computed<number>(() => checkedIds.value.size)
+
+const downloadingChecked = ref<boolean>(false)
+const cancelBatchDownload = ref<boolean>(false)
+const batchDownloadProgressText = ref<string>('')
+
+onUnmounted(() => {
+  cancelBatchDownload.value = true
+})
+
 watch(bangumiFollowInfo, () => {
   selectedIds.value.clear()
-  checkedIds.value.clear()
   selectionAreaRef.value?.selection?.clearSelection()
   selectionAreaRef.value?.$el.scrollTo({ top: 0, behavior: 'instant' })
 })
@@ -70,7 +90,7 @@ const { dropdownX, dropdownY, dropdownShowing, dropdownOptions, showDropdown } =
     dropdownShowing.value = false
   },
   () => {
-    bangumiFollowInfo.value.list?.forEach((ep) => selectedIds.value.add(ep.season_id))
+    currentPageIds.value.forEach((seasonId) => selectedIds.value.add(seasonId))
     dropdownShowing.value = false
   },
 )
@@ -105,50 +125,121 @@ const { downloadEpisode, checkboxChecked, handleCheckboxClick, handleContextMenu
   },
 )
 
+function toggleSelectCurrentPage() {
+  if (currentPageIds.value.length === 0) {
+    return
+  }
+  if (allCurrentPageChecked.value) {
+    currentPageIds.value.forEach((id) => checkedIds.value.delete(id))
+  } else {
+    currentPageIds.value.forEach((id) => checkedIds.value.add(id))
+  }
+}
+
+function clearCheckedIds() {
+  checkedIds.value.clear()
+}
+
 async function getBangumiFollowInfo(page: number) {
   if (store.userInfo === undefined) {
     return
   }
 
+  const prevPage = currentPage.value
+  const targetType = selectedType.value
+  const targetFollowStatus = selectedFollowStatus.value
   currentPage.value = page
 
   const result = await commands.getBangumiFollowInfo({
     vmid: store.userInfo.mid,
     pn: page,
-    type: selectedType.value,
-    follow_status: selectedFollowStatus.value,
+    type: targetType,
+    follow_status: targetFollowStatus,
   })
   if (result.status === 'error') {
     console.error(result.error)
+    currentPage.value = prevPage
+    selectedType.value = lastType
+    selectedFollowStatus.value = lastFollowStatus
+    message.error('获取追番列表失败，请稍后重试')
     return
   }
+
+  if (targetType !== lastType || targetFollowStatus !== lastFollowStatus) {
+    lastType = targetType
+    lastFollowStatus = targetFollowStatus
+    checkedIds.value.clear()
+    cancelBatchDownload.value = true
+  }
+
   bangumiFollowInfo.value = result.data
 }
 
-async function downloadSeason(seasonId: number) {
+async function downloadSeason(seasonId: number): Promise<boolean> {
   // 获取番剧信息，用于创建下载任务
   const result = await commands.getBangumiInfo({ SeasonId: seasonId })
   if (result.status === 'error') {
     console.error(result.error)
-    return
+    return false
   }
   const info = result.data
   // 创建下载任务
   await commands.createDownloadTasks({
     Bangumi: { info, ep_ids: info.episodes.map((ep) => ep.ep_id) },
   })
+  return true
+}
+
+function stopBatchDownload() {
+  cancelBatchDownload.value = true
 }
 
 async function downloadCheckedEpisodes() {
-  for (const seasonId of checkedIds.value) {
-    // 创建下载任务
-    await downloadSeason(seasonId)
-    // 播放下载动画
-    const card = bangumiFollowCardRefsMap.value.get(seasonId)
-    if (card !== undefined) {
-      card.playDownloadAnimation()
+  if (downloadingChecked.value || checkedIds.value.size === 0) {
+    return
+  }
+
+  const seasonIds = Array.from(checkedIds.value)
+  downloadingChecked.value = true
+  cancelBatchDownload.value = false
+  batchDownloadProgressText.value = `添加中 0/${seasonIds.length}`
+
+  let successCount = 0
+  let failCount = 0
+  try {
+    for (let i = 0; i < seasonIds.length; i += 1) {
+      if (cancelBatchDownload.value) {
+        break
+      }
+      batchDownloadProgressText.value = `添加中 ${i + 1}/${seasonIds.length}`
+      const seasonId = seasonIds[i]
+      const ok = await downloadSeason(seasonId)
+      if (ok) {
+        successCount += 1
+        checkedIds.value.delete(seasonId)
+        const card = bangumiFollowCardRefsMap.value.get(seasonId)
+        if (card !== undefined) {
+          card.playDownloadAnimation()
+        }
+      } else {
+        failCount += 1
+      }
+      if (i + 1 < seasonIds.length && !cancelBatchDownload.value) {
+        await new Promise((resolve) => setTimeout(resolve, 250))
+      }
     }
-    await new Promise((resolve) => setTimeout(resolve, 200))
+
+    if (cancelBatchDownload.value) {
+      message.warning(`已停止添加：成功 ${successCount} 部，失败 ${failCount} 部`)
+    } else if (failCount > 0) {
+      message.warning(`批量添加完成：成功 ${successCount} 部，失败 ${failCount} 部`)
+    } else {
+      message.success(`已添加 ${successCount} 部剧集到下载队列`)
+    }
+  } finally {
+    downloadingChecked.value = false
+    cancelBatchDownload.value = false
+    batchDownloadProgressText.value = ''
   }
 }
 
@@ -191,7 +282,7 @@ function useBangumiFollowCard(
           :handle-context-menu="handleContextMenu" />
       </div>
     </div>
-    <div class="flex gap-2 m-2 box-border">
+    <div class="flex flex-wrap items-center gap-2 m-2 box-border">
       <n-pagination :page-count="pageCount" :page="currentPage" @update:page="getBangumiFollowInfo($event)" />
       <n-select
         class="w-20"
@@ -205,7 +296,27 @@ function useBangumiFollowCard(
         :options="selectFollowStatusOptions"
         size="small"
         @update:value="getBangumiFollowInfo(1)" />
-      <n-button class="ml-auto" size="small" type="primary" @click="downloadCheckedEpisodes">下载勾选剧集</n-button>
+      <div class="ml-auto flex flex-wrap items-center gap-2">
+        <n-button size="small" :disabled="currentPageIds.length === 0" @click="toggleSelectCurrentPage">
+          {{ allCurrentPageChecked ? '取消本页' : '全选本页' }}
+        </n-button>
+        <n-button v-if="checkedCount > 0" size="small" :disabled="downloadingChecked" @click="clearCheckedIds">
+          清空({{ checkedCount }})
+        </n-button>
+        <n-button v-if="downloadingChecked" size="small" type="warning" @click="stopBatchDownload">停止添加</n-button>
+        <n-button
+          size="small"
+          type="primary"
+          :disabled="checkedCount === 0 || downloadingChecked"
+          :loading="downloadingChecked"
+          @click="downloadCheckedEpisodes">
+          {{
+            downloadingChecked
+              ? batchDownloadProgressText
+              : `下载勾选剧集${checkedCount > 0 ? `(${checkedCount})` : ''}`
+          }}
+        </n-button>
+      </div>
     </div>
 
     <n-dropdown

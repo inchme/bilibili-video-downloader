@@ -3,6 +3,41 @@ import { useStore } from '../../../store.ts'
 import { NTooltip, NInputGroupLabel, NCheckbox, NInputNumber, NInput, NInputGroup } from 'naive-ui'
 
 const store = useStore()
+
+type IntField = 'font_size' | 'lane_size' | 'width' | 'height'
+type FloatField =
+  | 'outline'
+  | 'alpha'
+  | 'duration'
+  | 'float_percentage'
+  | 'width_ratio'
+  | 'horizontal_gap'
+  | 'time_offset'
+
+function setIntField(key: IntField, val: number | null, min: number, max?: number) {
+  if (store.config === undefined || val === null || !Number.isFinite(val)) {
+    return
+  }
+  let next = Math.max(min, Math.round(val))
+  if (max !== undefined) {
+    next = Math.min(max, next)
+  }
+  store.config.danmaku_config[key] = next
+}
+
+function setFloatField(key: FloatField, val: number | null, min?: number, max?: number) {
+  if (store.config === undefined || val === null || !Number.isFinite(val)) {
+    return
+  }
+  let next = val
+  if (min !== undefined) {
+    next = Math.max(min, next)
+  }
+  if (max !== undefined) {
+    next = Math.min(max, next)
+  }
+  store.config.danmaku_config[key] = next
+}
 </script>
 
 <template>
@@ -25,11 +60,12 @@ const store = useStore()
             <n-input-group-label size="small">字体大小</n-input-group-label>
             <n-input-number
               class="w-full"
-              v-model:value="store.config.danmaku_config.font_size"
+              :value="store.config.danmaku_config.font_size"
               size="small"
-              :min="0"
-              :parse="(x: string) => Number(x)"
-              :show-button="false" />
+              :min="1"
+              :precision="0"
+              :show-button="false"
+              @update:value="(val) => setIntField('font_size', val, 1)" />
           </n-input-group>
         </template>
       </n-tooltip>
@@ -44,11 +80,11 @@ const store = useStore()
           <n-input-group-label size="small">描边宽度</n-input-group-label>
           <n-input-number
             class="w-full"
-            v-model:value="store.config.danmaku_config.outline"
+            :value="store.config.danmaku_config.outline"
             size="small"
             :min="0"
-            :parse="(x: string) => Number(x)"
-            :show-button="false" />
+            :show-button="false"
+            @update:value="(val) => setFloatField('outline', val, 0)" />
         </n-input-group>
       </template>
     </n-tooltip>
@@ -60,12 +96,12 @@ const store = useStore()
           <n-input-group-label size="small">不透明度</n-input-group-label>
           <n-input-number
             class="w-full"
-            v-model:value="store.config.danmaku_config.alpha"
+            :value="store.config.danmaku_config.alpha"
             size="small"
             :min="0"
             :max="1"
-            :parse="(x: string) => Number(x)"
-            :show-button="false" />
+            :show-button="false"
+            @update:value="(val) => setFloatField('alpha', val, 0, 1)" />
         </n-input-group>
       </template>
     </n-tooltip>
@@ -77,11 +113,11 @@ const store = useStore()
           <n-input-group-label size="small">在屏幕上的持续时间</n-input-group-label>
           <n-input-number
             class="w-full"
-            v-model:value="store.config.danmaku_config.duration"
+            :value="store.config.danmaku_config.duration"
             size="small"
-            :min="0"
-            :parse="(x: string) => Number(x)"
-            :show-button="false" />
+            :min="0.5"
+            :show-button="false"
+            @update:value="(val) => setFloatField('duration', val, 0.5)" />
         </n-input-group>
       </template>
     </n-tooltip>
@@ -93,12 +129,12 @@ const store = useStore()
           <n-input-group-label size="small">显示区域</n-input-group-label>
           <n-input-number
             class="w-full"
-            v-model:value="store.config.danmaku_config.float_percentage"
+            :value="store.config.danmaku_config.float_percentage"
             size="small"
             :min="0"
             :max="1"
-            :parse="(x: string) => Number(x)"
-            :show-button="false" />
+            :show-button="false"
+            @update:value="(val) => setFloatField('float_percentage', val, 0, 1)" />
         </n-input-group>
       </template>
     </n-tooltip>
@@ -112,11 +148,11 @@ const store = useStore()
           <n-input-group-label size="small">宽度乘子</n-input-group-label>
           <n-input-number
             class="w-full"
-            v-model:value="store.config.danmaku_config.width_ratio"
+            :value="store.config.danmaku_config.width_ratio"
             size="small"
-            :min="0"
-            :parse="(x: string) => Number(x)"
-            :show-button="false" />
+            :min="0.1"
+            :show-button="false"
+            @update:value="(val) => setFloatField('width_ratio', val, 0.1)" />
         </n-input-group>
       </template>
     </n-tooltip>
@@ -128,11 +164,11 @@ const store = useStore()
           <n-input-group-label size="small">最小水平间距</n-input-group-label>
           <n-input-number
             class="w-full"
-            v-model:value="store.config.danmaku_config.horizontal_gap"
+            :value="store.config.danmaku_config.horizontal_gap"
             size="small"
             :min="0"
-            :parse="(x: string) => Number(x)"
-            :show-button="false" />
+            :show-button="false"
+            @update:value="(val) => setFloatField('horizontal_gap', val, 0)" />
         </n-input-group>
       </template>
     </n-tooltip>
@@ -144,11 +180,12 @@ const store = useStore()
           <n-input-group-label size="small">行高</n-input-group-label>
           <n-input-number
             class="w-full"
-            v-model:value="store.config.danmaku_config.lane_size"
+            :value="store.config.danmaku_config.lane_size"
             size="small"
-            :min="0"
-            :parse="(x: string) => Number(x)"
-            :show-button="false" />
+            :min="1"
+            :precision="0"
+            :show-button="false"
+            @update:value="(val) => setIntField('lane_size', val, 1)" />
         </n-input-group>
       </template>
     </n-tooltip>
@@ -160,10 +197,10 @@ const store = useStore()
           <n-input-group-label size="small">延后</n-input-group-label>
           <n-input-number
             class="w-full"
-            v-model:value="store.config.danmaku_config.time_offset"
+            :value="store.config.danmaku_config.time_offset"
             size="small"
-            :parse="(x: string) => Number(x)"
-            :show-button="false" />
+            :show-button="false"
+            @update:value="(val) => setFloatField('time_offset', val)" />
         </n-input-group>
       </template>
     </n-tooltip>
@@ -176,11 +213,12 @@ const store = useStore()
           <n-input-group-label size="small">屏幕宽度</n-input-group-label>
           <n-input-number
             class="w-full"
-            v-model:value="store.config.danmaku_config.width"
+            :value="store.config.danmaku_config.width"
             size="small"
-            :min="0"
-            :parse="(x: string) => Number(x)"
-            :show-button="false" />
+            :min="100"
+            :precision="0"
+            :show-button="false"
+            @update:value="(val) => setIntField('width', val, 100)" />
         </n-input-group>
       </template>
     </n-tooltip>
@@ -193,11 +231,12 @@ const store = useStore()
           <n-input-group-label size="small">屏幕高度</n-input-group-label>
           <n-input-number
             class="w-full"
-            v-model:value="store.config.danmaku_config.height"
+            :value="store.config.danmaku_config.height"
             size="small"
-            :min="0"
-            :parse="(x: string) => Number(x)"
-            :show-button="false" />
+            :min="100"
+            :precision="0"
+            :show-button="false"
+            @update:value="(val) => setIntField('height', val, 100)" />
         </n-input-group>
       </template>
     </n-tooltip>

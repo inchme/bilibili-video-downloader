@@ -1,19 +1,22 @@
 <script setup lang="ts">
-import { computed, inject, onMounted, ref, useTemplateRef, watch } from 'vue'
+import { computed, inject, onMounted, onUnmounted, ref, useTemplateRef, watch } from 'vue'
 import { commands, FavFolders, Folder, FavInfo, MediaInFav } from '../../../bindings.ts'
 import { PartialSelectionOptions, SelectionArea } from '@viselect/vue'
 import { useEpisodeDropdown, useEpisodeSelection } from '../../../utils.tsx'
-import { NButton, NDropdown, NPagination, NSelect, SelectOption } from 'naive-ui'
+import { NButton, NDropdown, NPagination, NSelect, SelectOption, useMessage } from 'naive-ui'
 import { searchPaneRefKey } from '../../../injection_keys.ts'
 import FavCard from './FavCard.vue'
 
 const favInfo = defineModel<FavInfo>('favInfo', { required: true })
 
+const message = useMessage()
 const searchPaneRef = inject(searchPaneRefKey)
 
 const favFolders = ref<FavFolders>()
 const selectedMediaListId = ref<number>(favInfo.value.info.id)
 const currentPage = ref<number>(1)
+let lastMediaListId = favInfo.value.info.id
+let lastOwnerMid = favInfo.value.info.mid
 
 const selectedFolder = computed<Folder | undefined>(() => {
   return favFolders.value?.list.find((folder) => folder.id === selectedMediaListId.value)
@@ -30,25 +33,59 @@ const selectOptions = computed<SelectOption[]>(() => {
 })
 
 const pageCount = computed<number>(() => {
-  if (selectedFolder.value === undefined) {
-    return 1
-  }
-  return Math.ceil(selectedFolder.value.media_count / 36)
+  const mediaCount =
+    favInfo.value.info.id === selectedMediaListId.value
+      ? (favInfo.value.info.media_count ?? selectedFolder.value?.media_count ?? 0)
+      : (selectedFolder.value?.media_count ?? favInfo.value.info.media_count ?? 0)
+  return Math.max(1, Math.ceil(mediaCount / 36))
 })
 
-onMounted(async () => {
-  const result = await commands.getFavFolders(favInfo.value.info.mid)
+const currentPageDownloadableIds = computed<number[]>(() => {
+  return (favInfo.value.medias ?? []).filter((media) => media.attr === 0 && media.type === 2).map((media) => media.id)
+})
+
+const allCurrentPageChecked = computed<boolean>(() => {
+  return (
+    currentPageDownloadableIds.value.length > 0 &&
+    currentPageDownloadableIds.value.every((id) => checkedIds.value.has(id))
+  )
+})
+
+const checkedCount = computed<number>(() => checkedIds.value.size)
+
+const selectingAllFolder = ref<boolean>(false)
+const selectAllProgressText = ref<string>('全选整个收藏夹')
+let folderFetchToken = 0
+const allFolderCache = new Map<number, { ids: number[]; skipped: number }>()
+
+const downloadingChecked = ref<boolean>(false)
+const cancelBatchDownload = ref<boolean>(false)
+const batchDownloadProgressText = ref<string>('')
+
+async function loadFavFolders(mid: number) {
+  const result = await commands.getFavFolders(mid)
   if (result.status === 'error') {
     console.error(result.error)
     return
   }
-  favFolders.value = result.data
+  if (mid === lastOwnerMid) {
+    favFolders.value = result.data
+  }
+}
+
+onMounted(async () => {
+  await loadFavFolders(favInfo.value.info.mid)
+})
+
+onUnmounted(() => {
+  folderFetchToken += 1
+  cancelBatchDownload.value = true
 })
 
 watch(
   () => selectedMediaListId.value,
-  () => {
-    if (favFolders.value === undefined) {
+  (newId) => {
+    if (favFolders.value === undefined || newId === favInfo.value.info.id) {
       return
     }
     getFav(1)
@@ -60,6 +97,7 @@ async function getFav(page: number) {
   const result = await commands.getFavInfo({ media_list_id: selectedMediaListId.value, pn: page })
   if (result.status === 'error') {
     console.error(result.error)
+    message.error('获取收藏夹页面失败，请稍后重试')
     return
   }
   favInfo.value = result.data
@@ -81,11 +119,28 @@ const selectionAreaRef = useTemplateRef('selectionAreaRef')
 const { selectedIds, updateSelectedIds, unselectAll } = useEpisodeSelection()
 const checkedIds = ref<Set<number>>(new Set())
 
-watch(favInfo, async () => {
+watch(favInfo, async (newFav) => {
   selectedIds.value.clear()
-  checkedIds.value.clear()
   selectionAreaRef.value?.selection?.clearSelection()
   selectionAreaRef.value?.$el.scrollTo({ top: 0, behavior: 'instant' })
+
+  if (newFav.info.mid !== lastOwnerMid) {
+    lastOwnerMid = newFav.info.mid
+    favFolders.value = undefined
+    await loadFavFolders(newFav.info.mid)
+  }
+
+  if (newFav.info.id !== lastMediaListId) {
+    lastMediaListId = newFav.info.id
+    selectedMediaListId.value = newFav.info.id
+    currentPage.value = 1
+    checkedIds.value.clear()
+    allFolderCache.clear()
+    folderFetchToken += 1
+    selectingAllFolder.value = false
+    selectAllProgressText.value = '全选整个收藏夹'
+    cancelBatchDownload.value = true
+  }
 })
 
 const { dropdownX, dropdownY, dropdownShowing, dropdownOptions, showDropdown } = useEpisodeDropdown(
@@ -98,9 +153,7 @@ const { dropdownX, dropdownY, dropdownShowing, dropdownOptions, showDropdown } =
     dropdownShowing.value = false
   },
   () => {
-    favInfo.value.medias
-      ?.filter((media) => media.attr === 0 && media.type === 2)
-      .forEach((media) => selectedIds.value.add(media.id))
+    currentPageDownloadableIds.value.forEach((id) => selectedIds.value.add(id))
     dropdownShowing.value = false
   },
 )
@@ -135,27 +188,177 @@ const { downloadEpisode, checkboxChecked, handleCheckboxClick, handleContextMenu
   },
 )
 
-async function downloadNormalEpisode(aid: number) {
+function toggleSelectCurrentPage() {
+  if (currentPageDownloadableIds.value.length === 0) {
+    return
+  }
+  if (allCurrentPageChecked.value) {
+    currentPageDownloadableIds.value.forEach((id) => checkedIds.value.delete(id))
+  } else {
+    currentPageDownloadableIds.value.forEach((id) => checkedIds.value.add(id))
+  }
+}
+
+function clearCheckedIds() {
+  checkedIds.value.clear()
+}
+
+function applyFolderSelection(ids: number[], skipped: number) {
+  ids.forEach((id) => checkedIds.value.add(id))
+  if (skipped > 0) {
+    message.success(`已全选收藏夹共 ${ids.length} 个可下载视频（已跳过 ${skipped} 个失效或不支持的条目）`)
+  } else {
+    message.success(`已全选收藏夹共 ${ids.length} 个可下载视频`)
+  }
+}
+
+async function selectAllInFolder() {
+  if (selectingAllFolder.value || downloadingChecked.value) {
+    return
+  }
+  const targetId = selectedMediaListId.value
+  const cached = allFolderCache.get(targetId)
+  if (cached !== undefined) {
+    applyFolderSelection(cached.ids, cached.skipped)
+    return
+  }
+
+  const MAX_PAGES = 500
+  let totalPages = Math.min(MAX_PAGES, pageCount.value)
+  const token = ++folderFetchToken
+  selectingAllFolder.value = true
+  selectAllProgressText.value = `加载 0/${totalPages} 页`
+
+  const idSet = new Set<number>()
+  let skipped = 0
+  let completed = true
+
+  try {
+    for (let page = 1; page <= totalPages && page <= MAX_PAGES; page += 1) {
+      if (token !== folderFetchToken || targetId !== selectedMediaListId.value) {
+        return
+      }
+
+      let pageData: FavInfo
+      if (page === currentPage.value && favInfo.value.info.id === targetId) {
+        pageData = favInfo.value
+      } else {
+        const result = await commands.getFavInfo({ media_list_id: targetId, pn: page })
+        if (token !== folderFetchToken || targetId !== selectedMediaListId.value) {
+          return
+        }
+        if (result.status === 'error') {
+          console.error(result.error)
+          message.error(`拉取第 ${page} 页失败，已保留已加载的 ${idSet.size} 个视频`)
+          completed = false
+          break
+        }
+        pageData = result.data
+      }
+
+      const dynamicPages = Math.min(MAX_PAGES, Math.max(1, Math.ceil((pageData.info.media_count ?? 0) / 36)))
+      totalPages = Math.max(totalPages, dynamicPages)
+
+      const medias = pageData.medias ?? []
+      for (const media of medias) {
+        if (media.attr === 0 && media.type === 2) {
+          idSet.add(media.id)
+        } else {
+          skipped += 1
+        }
+      }
+
+      selectAllProgressText.value = `加载 ${page}/${totalPages} 页`
+      if (!pageData.has_more) {
+        break
+      }
+      if (page === totalPages && totalPages < MAX_PAGES) {
+        totalPages += 1
+      }
+      if (page < MAX_PAGES) {
+        await new Promise((resolve) => setTimeout(resolve, 150))
+      }
+    }
+
+    if (token !== folderFetchToken || targetId !== selectedMediaListId.value) {
+      return
+    }
+
+    const ids = Array.from(idSet)
+    if (completed) {
+      allFolderCache.set(targetId, { ids, skipped })
+    }
+    applyFolderSelection(ids, skipped)
+  } finally {
+    if (token === folderFetchToken) {
+      selectingAllFolder.value = false
+      selectAllProgressText.value = '全选整个收藏夹'
+    }
+  }
+}
+
+async function downloadNormalEpisode(aid: number): Promise<boolean> {
   // 获取普通视频信息，用于创建下载任务
   const result = await commands.getNormalInfo({ Aid: aid })
   if (result.status === 'error') {
     console.error(result.error)
-    return
+    return false
   }
   // 创建下载任务
   await commands.createDownloadTasks({ Normal: { info: result.data, aid_cid_pairs: [[aid, null]] } })
+  return true
+}
+
+function stopBatchDownload() {
+  cancelBatchDownload.value = true
 }
 
 async function downloadCheckedEpisodes() {
-  for (const aid of checkedIds.value) {
-    // 创建下载任务
-    await downloadNormalEpisode(aid)
-    // 播放下载动画
-    const card = favCardRefsMap.value.get(aid)
-    if (card !== undefined) {
-      card.playDownloadAnimation()
+  if (downloadingChecked.value || checkedIds.value.size === 0) {
+    return
+  }
+
+  const aids = Array.from(checkedIds.value)
+  downloadingChecked.value = true
+  cancelBatchDownload.value = false
+  batchDownloadProgressText.value = `添加中 0/${aids.length}`
+
+  let successCount = 0
+  let failCount = 0
+  try {
+    for (let i = 0; i < aids.length; i += 1) {
+      if (cancelBatchDownload.value) {
+        break
+      }
+      batchDownloadProgressText.value = `添加中 ${i + 1}/${aids.length}`
+      const aid = aids[i]
+      const ok = await downloadNormalEpisode(aid)
+      if (ok) {
+        successCount += 1
+        checkedIds.value.delete(aid)
+        const card = favCardRefsMap.value.get(aid)
+        if (card !== undefined) {
+          card.playDownloadAnimation()
+        }
+      } else {
+        failCount += 1
+      }
+      if (i + 1 < aids.length && !cancelBatchDownload.value) {
+        await new Promise((resolve) => setTimeout(resolve, 250))
+      }
     }
-    await new Promise((resolve) => setTimeout(resolve, 200))
+
+    if (cancelBatchDownload.value) {
+      message.warning(`已停止添加：成功 ${successCount} 个，失败 ${failCount} 个`)
+    } else if (failCount > 0) {
+      message.warning(`批量添加完成：成功 ${successCount} 个，失败 ${failCount} 个`)
+    } else {
+      message.success(`已添加 ${successCount} 个视频到下载队列`)
+    }
+  } finally {
+    downloadingChecked.value = false
+    cancelBatchDownload.value = false
+    batchDownloadProgressText.value = ''
   }
 }
 
@@ -212,10 +415,37 @@ function useFavCard(
       </div>
     </div>
 
-    <div class="flex gap-2 m-2 box-border">
+    <div class="flex flex-wrap items-center gap-2 m-2 box-border">
       <n-pagination :page-count="pageCount" :page="currentPage" @update:page="getFav($event)" />
       <n-select class="w-40%" size="small" v-model:value="selectedMediaListId" :options="selectOptions" />
-      <n-button class="ml-auto" size="small" type="primary" @click="downloadCheckedEpisodes">下载勾选视频</n-button>
+      <div class="ml-auto flex flex-wrap items-center gap-2">
+        <n-button size="small" :disabled="currentPageDownloadableIds.length === 0" @click="toggleSelectCurrentPage">
+          {{ allCurrentPageChecked ? '取消本页' : '全选本页' }}
+        </n-button>
+        <n-button
+          size="small"
+          :disabled="selectingAllFolder || downloadingChecked"
+          :loading="selectingAllFolder"
+          @click="selectAllInFolder">
+          {{ selectAllProgressText }}
+        </n-button>
+        <n-button v-if="checkedCount > 0" size="small" :disabled="downloadingChecked" @click="clearCheckedIds">
+          清空({{ checkedCount }})
+        </n-button>
+        <n-button v-if="downloadingChecked" size="small" type="warning" @click="stopBatchDownload">停止添加</n-button>
+        <n-button
+          size="small"
+          type="primary"
+          :disabled="checkedCount === 0 || downloadingChecked"
+          :loading="downloadingChecked"
+          @click="downloadCheckedEpisodes">
+          {{
+            downloadingChecked
+              ? batchDownloadProgressText
+              : `下载勾选视频${checkedCount > 0 ? `(${checkedCount})` : ''}`
+          }}
+        </n-button>
+      </div>
     </div>
 
     <n-dropdown

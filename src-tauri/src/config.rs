@@ -74,7 +74,7 @@ impl Config {
         let app_data_dir = app.path().app_data_dir()?;
         let config_path = app_data_dir.join("config.json");
         let config_string = serde_json::to_string_pretty(self)?;
-        std::fs::write(config_path, config_string)?;
+        crate::utils::write_file_atomic(&config_path, config_string.as_bytes())?;
         Ok(())
     }
 

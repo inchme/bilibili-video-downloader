@@ -12,7 +12,7 @@ use crate::{
         download_progress::DownloadProgress,
         download_task::DownloadTask,
     },
-    extensions::{AppHandleExt, GetOrInitPlayerInfo},
+    extensions::{AppHandleExt, EyreReportToMessage, GetOrInitPlayerInfo},
     types::player_info::PlayerInfo,
     utils,
 };
@@ -138,6 +138,10 @@ impl VideoProcessTask {
         let output = rx.await??;
 
         if !output.status.success() {
+            let _ = std::fs::remove_file(&output_path);
+            if let Some(metadata_path) = &metadata_path {
+                let _ = std::fs::remove_file(metadata_path);
+            }
             let stderr = String::from_utf8_lossy(&output.stderr);
             let stdout = String::from_utf8_lossy(&output.stdout);
             let err = eyre!(format!("STDOUT: {stdout}"))
@@ -146,15 +150,26 @@ impl VideoProcessTask {
             return Err(err);
         }
 
+        if !std::fs::metadata(&output_path)
+            .map(|m| m.len() > 0)
+            .unwrap_or(false)
+        {
+            let _ = std::fs::remove_file(&output_path);
+            if let Some(metadata_path) = &metadata_path {
+                let _ = std::fs::remove_file(metadata_path);
+            }
+            return Err(eyre!("FFmpeg 输出文件为空，已保留原视频和音频文件"));
+        }
+
         std::fs::remove_file(&video_path)
             .wrap_err(format!("删除视频文件`{}`失败", video_path.display()))?;
-        std::fs::remove_file(&audio_path)
-            .wrap_err(format!("删除音频文件`{}`失败", audio_path.display()))?;
         std::fs::rename(&output_path, &video_path).wrap_err(format!(
             "将`{}`重命名为`{}`失败",
             output_path.display(),
             video_path.display()
         ))?;
+        std::fs::remove_file(&audio_path)
+            .wrap_err(format!("删除音频文件`{}`失败", audio_path.display()))?;
 
         if let Some(metadata_path) = metadata_path {
             std::fs::remove_file(&metadata_path).wrap_err(format!(
@@ -227,6 +242,7 @@ impl VideoProcessTask {
         let output = rx.await??;
 
         if !output.status.success() {
+            let _ = std::fs::remove_file(&output_path);
             let stderr = String::from_utf8_lossy(&output.stderr);
             let stdout = String::from_utf8_lossy(&output.stdout);
             let err = eyre!(format!("STDOUT: {stdout}"))
@@ -235,15 +251,23 @@ impl VideoProcessTask {
             return Err(err);
         }
 
+        if !std::fs::metadata(&output_path)
+            .map(|m| m.len() > 0)
+            .unwrap_or(false)
+        {
+            let _ = std::fs::remove_file(&output_path);
+            return Err(eyre!("FFmpeg 输出文件为空，已保留原视频和音频文件"));
+        }
+
         std::fs::remove_file(&video_path)
             .wrap_err(format!("删除视频文件`{}`失败", video_path.display()))?;
-        std::fs::remove_file(&audio_path)
-            .wrap_err(format!("删除音频文件`{}`失败", audio_path.display()))?;
         std::fs::rename(&output_path, &video_path).wrap_err(format!(
             "将`{}`重命名为`{}`失败",
             output_path.display(),
             video_path.display()
         ))?;
+        std::fs::remove_file(&audio_path)
+            .wrap_err(format!("删除音频文件`{}`失败", audio_path.display()))?;
 
         download_task.update_progress(|p| p.video_process_task.completed = true);
 
@@ -313,12 +337,23 @@ impl VideoProcessTask {
         let output = rx.await??;
 
         if !output.status.success() {
+            let _ = std::fs::remove_file(&output_path);
+            let _ = std::fs::remove_file(&metadata_path);
             let stderr = String::from_utf8_lossy(&output.stderr);
             let stdout = String::from_utf8_lossy(&output.stdout);
             let err = eyre!(format!("STDOUT: {stdout}"))
                 .wrap_err(format!("STDERR: {stderr}"))
                 .wrap_err("原因可能是视频或音频文件损坏，建议[重来]试试");
             return Err(err);
+        }
+
+        if !std::fs::metadata(&output_path)
+            .map(|m| m.len() > 0)
+            .unwrap_or(false)
+        {
+            let _ = std::fs::remove_file(&output_path);
+            let _ = std::fs::remove_file(&metadata_path);
+            return Err(eyre!("FFmpeg 输出文件为空，已保留原视频文件"));
         }
 
         std::fs::remove_file(&video_path)
@@ -350,27 +385,45 @@ impl VideoProcessTask {
         };
 
         if self.embed_chapter_selected {
-            let player_info = player_info.get_or_init(app, progress).await?;
-            let segments = player_info
-                .view_points
-                .iter()
-                .map(|vp| ChapterSegment {
-                    title: vp.content.clone(),
-                    start: vp.from,
-                    end: vp.to,
-                })
-                .collect();
-            chapter_segments = ChapterSegments { segments };
+            match player_info.get_or_init(app, progress).await {
+                Ok(player_info) => {
+                    let segments = player_info
+                        .view_points
+                        .iter()
+                        .map(|vp| ChapterSegment {
+                            title: vp.content.clone(),
+                            start: vp.from,
+                            end: vp.to,
+                        })
+                        .collect();
+                    chapter_segments = ChapterSegments { segments };
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        err_title = "获取播放器章节信息失败，将跳过章节标记继续处理",
+                        message = err.to_message()
+                    );
+                }
+            }
         }
 
         if let (true, Some(bvid)) = (self.embed_skip_selected, &progress.bvid) {
             let bili_client = app.get_bili_client();
             let cid = Some(progress.cid);
 
-            let skip_segments = bili_client.get_skip_segments(bvid, cid).await?;
-            for segment in skip_segments.0 {
-                if let Some(chapter_segment) = segment.into_chapter_segment() {
-                    chapter_segments.insert(chapter_segment);
+            match bili_client.get_skip_segments(bvid, cid).await {
+                Ok(skip_segments) => {
+                    for segment in skip_segments.0 {
+                        if let Some(chapter_segment) = segment.into_chapter_segment() {
+                            chapter_segments.insert(chapter_segment);
+                        }
+                    }
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        err_title = "获取广告跳过片段失败，将跳过广告标记继续合并",
+                        message = err.to_message()
+                    );
                 }
             }
         }

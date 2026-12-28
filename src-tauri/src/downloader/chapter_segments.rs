@@ -76,9 +76,10 @@ impl ChapterSegments {
         use std::fmt::Write;
 
         fn write_segment(content: &mut String, title: &str, start: i64, end: i64) {
+            let escaped = escape_ffmetadata_value(title);
             let _ = writeln!(
                 content,
-                "[CHAPTER]\nTIMEBASE=1/1\nSTART={start}\nEND={end}\ntitle={title}\n"
+                "[CHAPTER]\nTIMEBASE=1/1\nSTART={start}\nEND={end}\ntitle={escaped}\n"
             );
         }
 
@@ -88,6 +89,9 @@ impl ChapterSegments {
 
         let mut last_end = 0;
         for segment in &self.segments {
+            if segment.start < 0 || segment.start >= segment.end {
+                continue;
+            }
             // 检查当前片段的开始时间与上一个片段的结束时间之间是否有间隙
             if segment.start > last_end {
                 // 如果有间隙，则插入一个标题为空格的空白片段
@@ -118,5 +122,54 @@ impl ChapterSegments {
     /// 检查两个片段是否重叠。
     fn overlaps(s1: &ChapterSegment, s2: &ChapterSegment) -> bool {
         s1.start < s1.end && s2.start < s2.end && s1.start < s2.end && s2.start < s1.end
+    }
+}
+
+fn escape_ffmetadata_value(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '\\' => out.push_str("\\\\"),
+            '=' => out.push_str("\\="),
+            ';' => out.push_str("\\;"),
+            '#' => out.push_str("\\#"),
+            '\r' | '\n' => out.push(' '),
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{ChapterSegment, ChapterSegments};
+
+    #[test]
+    fn generate_chapter_metadata_escapes_special_chars_and_skips_invalid() {
+        let chapters = ChapterSegments {
+            segments: vec![
+                ChapterSegment {
+                    title: "neg".to_string(),
+                    start: -5,
+                    end: 5,
+                },
+                ChapterSegment {
+                    title: "empty".to_string(),
+                    start: 10,
+                    end: 10,
+                },
+                ChapterSegment {
+                    title: "A=B;C#D\\E\nF\rG".to_string(),
+                    start: 0,
+                    end: 20,
+                },
+            ],
+        };
+
+        let meta = chapters.generate_chapter_metadata(30);
+        assert!(!meta.contains("title=neg"));
+        assert!(!meta.contains("title=empty"));
+        assert!(meta.contains(r"title=A\=B\;C\#D\\E F G"));
+        assert!(meta.contains("START=20\nEND=30"));
     }
 }

@@ -5,7 +5,7 @@ use eyre::{OptionExt, WrapErr, eyre};
 use serde::{Deserialize, Serialize};
 use specta::Type;
 use tracing::instrument;
-use yaserde::{YaDeserialize, YaSerialize};
+use yaserde::YaSerialize;
 
 use crate::{
     config::FileExistAction,
@@ -98,10 +98,11 @@ impl NfoTask {
         std::fs::write(&nfo_path, movie_nfo)
             .wrap_err(format!("保存普通视频NFO到`{}`失败", nfo_path.display()))?;
 
-        if let Some(ugc_season) = &info.ugc_season {
-            let collection_cover = &ugc_season.cover;
+        if let Some(ugc_season) = &info.ugc_season
+            && let Some(collection_cover) = crate::utils::normalize_http_url(&ugc_season.cover)
+        {
             let (cover_data, ext) = bili_client
-                .get_cover_data_and_ext(collection_cover)
+                .get_cover_data_and_ext(&collection_cover)
                 .await
                 .wrap_err("获取普通视频合集封面失败")?;
             let cover_path = episode_dir.join(format!("poster.{ext}"));
@@ -155,19 +156,19 @@ impl NfoTask {
             episode_details_nfo_path.display()
         ))?;
 
-        let poster_url = &info.cover;
-        let (poster_data, ext) = bili_client
-            .get_cover_data_and_ext(poster_url)
-            .await
-            .wrap_err("获取番剧封面失败")?;
-        let poster_path = episode_dir.join(format!("poster.{ext}"));
-        std::fs::write(&poster_path, poster_data)
-            .wrap_err(format!("保存番剧封面到`{}`失败", poster_path.display()))?;
+        if let Some(poster_url) = crate::utils::normalize_http_url(&info.cover) {
+            let (poster_data, ext) = bili_client
+                .get_cover_data_and_ext(&poster_url)
+                .await
+                .wrap_err("获取番剧封面失败")?;
+            let poster_path = episode_dir.join(format!("poster.{ext}"));
+            std::fs::write(&poster_path, poster_data)
+                .wrap_err(format!("保存番剧封面到`{}`失败", poster_path.display()))?;
+        }
 
-        let fanart_url = &info.bkg_cover;
-        if !fanart_url.is_empty() {
+        if let Some(fanart_url) = crate::utils::normalize_http_url(&info.bkg_cover) {
             let (fanart_data, ext) = bili_client
-                .get_cover_data_and_ext(fanart_url)
+                .get_cover_data_and_ext(&fanart_url)
                 .await
                 .wrap_err("获取番剧封面失败")?;
             let fanart_path = episode_dir.join(format!("fanart.{ext}"));
@@ -218,14 +219,15 @@ impl NfoTask {
             episode_details_nfo_path.display()
         ))?;
 
-        let poster_url = &info.cover;
-        let (poster_data, ext) = bili_client
-            .get_cover_data_and_ext(poster_url)
-            .await
-            .wrap_err("获取课程封面失败")?;
-        let poster_path = episode_dir.join(format!("poster.{ext}"));
-        std::fs::write(&poster_path, poster_data)
-            .wrap_err(format!("保存课程封面到`{}`失败", poster_path.display()))?;
+        if let Some(poster_url) = crate::utils::normalize_http_url(&info.cover) {
+            let (poster_data, ext) = bili_client
+                .get_cover_data_and_ext(&poster_url)
+                .await
+                .wrap_err("获取课程封面失败")?;
+            let poster_path = episode_dir.join(format!("poster.{ext}"));
+            std::fs::write(&poster_path, poster_data)
+                .wrap_err(format!("保存课程封面到`{}`失败", poster_path.display()))?;
+        }
 
         download_task.update_progress(|p| p.nfo_task.completed = true);
 
@@ -233,7 +235,7 @@ impl NfoTask {
     }
 }
 
-#[derive(YaSerialize, YaDeserialize)]
+#[derive(YaSerialize)]
 #[yaserde(rename = "movie")]
 struct Movie {
     title: String,
@@ -251,14 +253,14 @@ struct Movie {
     actor: Vec<Actor>,
 }
 
-#[derive(YaSerialize, YaDeserialize)]
+#[derive(YaSerialize)]
 #[yaserde(rename = "set")]
 struct Set {
     name: String,
     overview: String,
 }
 
-#[derive(YaSerialize, YaDeserialize)]
+#[derive(YaSerialize)]
 #[yaserde(rename = "actor")]
 struct Actor {
     name: String,
@@ -267,7 +269,7 @@ struct Actor {
     thumb: String,
 }
 
-#[derive(YaSerialize, YaDeserialize)]
+#[derive(YaSerialize)]
 #[yaserde(rename = "tvshow")]
 struct Tvshow {
     title: String,
@@ -283,7 +285,7 @@ struct Tvshow {
     director: Vec<String>,
 }
 
-#[derive(YaSerialize, YaDeserialize)]
+#[derive(YaSerialize)]
 #[yaserde(rename = "episodedetails")]
 struct EpisodeDetails {
     title: String,
@@ -415,12 +417,9 @@ impl BangumiInfo {
         let title = episode
             .show_title
             .clone()
-            .ok_or_eyre("episode.show_title为None")?;
+            .unwrap_or_else(|| episode.title.clone());
 
-        let plot = episode
-            .share_copy
-            .clone()
-            .ok_or_eyre("episode.share_copy为None")?;
+        let plot = episode.share_copy.clone().unwrap_or_default();
 
         let duration = episode.duration.ok_or_eyre("episode.duration为None")?;
 

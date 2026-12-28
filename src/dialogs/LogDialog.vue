@@ -163,6 +163,8 @@ watch(showing, async () => {
   }
 })
 
+const MAX_LIVE_LOG_RECORDS = 3000
+
 let unListenLogEvent: () => void | undefined
 onMounted(() => {
   events.logEvent
@@ -171,6 +173,9 @@ onMounted(() => {
 
       const logRecord = logMetadataToLogRecord(logMetadata)
       liveLogRecords.value.push(logRecord)
+      if (liveLogRecords.value.length > MAX_LIVE_LOG_RECORDS + 200) {
+        liveLogRecords.value.splice(0, liveLogRecords.value.length - MAX_LIVE_LOG_RECORDS)
+      }
       triggerRef(liveLogRecords)
 
       if (logRecord.level === 'ERROR') {

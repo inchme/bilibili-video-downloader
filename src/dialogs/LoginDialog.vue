@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { commands, QrcodeData, QrcodeStatus } from '../bindings.ts'
-import { ref, watch } from 'vue'
+import { onUnmounted, ref, watch } from 'vue'
 import { NDialog, NModal, NQrCode, NTabPane, NTabs, useMessage } from 'naive-ui'
 import { useStore } from '../store.ts'
 import icon from '../../src-tauri/icons/128x128.png'
@@ -13,10 +13,25 @@ const message = useMessage()
 const showing = defineModel<boolean>('showing', { required: true })
 
 const currentTabName = ref<'cookie' | 'qrcode'>('cookie')
+let pollInterval: ReturnType<typeof setInterval> | undefined
+
+function clearPollInterval() {
+  if (pollInterval !== undefined) {
+    clearInterval(pollInterval)
+    pollInterval = undefined
+  }
+}
+
+onUnmounted(() => {
+  clearPollInterval()
+})
 
 // 只要showing有任何变动，currentTabName就改为cookie
 watch(showing, () => {
   currentTabName.value = 'cookie'
+  if (!showing.value) {
+    clearPollInterval()
+  }
 })
 
 watch(
@@ -48,6 +63,7 @@ watch(
 
 watch([showing, currentTabName], async () => {
   if (currentTabName.value !== 'qrcode' || !showing.value) {
+    clearPollInterval()
     return
   }
   // 如果当前选项卡是二维码，并且dialog正在显示，则生成二维码
@@ -58,16 +74,17 @@ const qrcodeData = ref<QrcodeData>()
 const qrcodeStatus = ref<QrcodeStatus>()
 
 async function generateQrcode() {
+  clearPollInterval()
   const result = await commands.generateQrcode()
   if (result.status === 'error') {
     console.error(result.error)
     return
   }
   qrcodeData.value = result.data
-  // 每隔一秒获取一次二维码状态，直到showing为false
-  const interval = setInterval(async () => {
-    if (!showing.value) {
-      clearInterval(interval)
+  // 每隔一秒获取一次二维码状态，直到showing为false或切换tab
+  pollInterval = setInterval(async () => {
+    if (!showing.value || currentTabName.value !== 'qrcode') {
+      clearPollInterval()
       return
     }
     await getQrcodeStatus()
@@ -93,6 +110,7 @@ function handleQrcodeStatus() {
   }
 
   if (qrcodeStatus.value.code === 0) {
+    clearPollInterval()
     store.config.sessdata = qrcodeStatus.value.sessdata
     showing.value = false
     message.success('登录成功')

@@ -70,23 +70,24 @@ impl FmtParams {
             &config.dir_fmt
         };
 
-        let dir_fmt_parts: Vec<&str> = dir_fmt.split('/').collect();
-        let mut dir_names = Vec::new();
+        let mut dir_fmt_parts: Vec<&str> = dir_fmt.split('/').collect();
+        let filename_fmt = dir_fmt_parts.pop().ok_or_eyre("没有找到文件名部分")?;
+        let mut episode_dir = config.download_dir.clone();
         for fmt in dir_fmt_parts {
             let dir_name = strfmt(fmt, &vars).wrap_err("格式化目录名失败")?;
             let dir_name = filename_filter(&dir_name);
             if !dir_name.is_empty() {
-                dir_names.push(dir_name);
+                episode_dir = episode_dir.join(dir_name);
             }
         }
 
-        // 最后一部分是文件名
-        let filename = dir_names.pop().ok_or_eyre("没有找到文件名部分")?;
-        // 剩下的部分是目录名
-        let mut episode_dir = config.download_dir.clone();
-        for dir_name in dir_names {
-            episode_dir = episode_dir.join(dir_name);
-        }
+        let raw_filename = strfmt(filename_fmt, &vars).wrap_err("格式化文件名失败")?;
+        let filtered_filename = filename_filter(&raw_filename);
+        let filename = if filtered_filename.is_empty() {
+            format!("{}_{}", self.aid, self.cid)
+        } else {
+            filtered_filename
+        };
 
         Ok((episode_dir, filename))
     }

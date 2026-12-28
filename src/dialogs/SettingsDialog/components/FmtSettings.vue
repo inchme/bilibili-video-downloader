@@ -195,7 +195,7 @@ function AvailableFmtFields() {
           影响字段
           <span class="rounded bg-gray-500 px-1 select-all">pub_ts</span>
           和
-          <span class="rounded bg-gray-500 px-1 select-all">created_ts</span>
+          <span class="rounded bg-gray-500 px-1 select-all">create_ts</span>
           的格式
         </div>
         <div>

@@ -66,24 +66,33 @@ pub fn save_config(app: AppHandle, config: Config) -> CommandResult<()> {
     let config_state = app.get_config();
 
     let enable_file_logger = config.enable_file_logger;
-    let (proxy_changed, file_logger_changed) = {
+    let new_task_concurrency = config.task_concurrency;
+    let new_chunk_concurrency = config.chunk_concurrency;
+    let (proxy_changed, file_logger_changed, concurrency_changed) = {
         let current_config = config_state.read();
         (
             current_config.proxy_mode != config.proxy_mode
                 || current_config.proxy_host != config.proxy_host
                 || current_config.proxy_port != config.proxy_port,
             current_config.enable_file_logger != enable_file_logger,
+            current_config.task_concurrency != new_task_concurrency
+                || current_config.chunk_concurrency != new_chunk_concurrency,
         )
     };
 
     {
         // 包裹在大括号中，以便自动释放写锁
         let mut config_state = config_state.write();
-        *config_state = config;
-        config_state
+        config
             .save(&app)
             .map_err(|err| CommandError::from("保存配置失败", err))?;
+        *config_state = config;
         tracing::debug!("保存配置成功");
+    }
+
+    if concurrency_changed {
+        app.get_download_manager()
+            .update_concurrency(new_task_concurrency, new_chunk_concurrency);
     }
 
     if proxy_changed {
@@ -399,6 +408,9 @@ pub fn get_logs_dir_size(app: AppHandle) -> CommandResult<u64> {
     let logs_dir = logger::logs_dir(&app)
         .wrap_err("获取日志目录失败")
         .map_err(|err| CommandError::from("获取日志目录大小失败", err))?;
+    if !logs_dir.exists() {
+        return Ok(0);
+    }
     let logs_dir_size = std::fs::read_dir(&logs_dir)
         .wrap_err(format!("读取日志目录`{}`失败", logs_dir.display()))
         .map_err(|err| CommandError::from("获取日志目录大小失败", err))?
@@ -499,9 +511,17 @@ pub fn open_log_file(path: &str) -> CommandResult<Vec<LogMetadata>> {
             continue;
         }
 
-        let log: LogMetadata = serde_json::from_str(&line)
-            .wrap_err(format!("将日志文件的第`{line_num}`行解析为LogMetadata失败"))
-            .map_err(|err| CommandError::from("打开日志文件失败", err))?;
+        let log: LogMetadata = match serde_json::from_str(&line) {
+            Ok(log) => log,
+            Err(err) => {
+                tracing::warn!(
+                    line_num,
+                    err = %err,
+                    "跳过无法解析的日志行"
+                );
+                continue;
+            }
+        };
 
         logs.push(log);
     }

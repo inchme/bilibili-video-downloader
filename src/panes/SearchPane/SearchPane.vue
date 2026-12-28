@@ -69,22 +69,25 @@ async function search(input: string, searchType: SearchType) {
   const isUrl = input.startsWith('http')
 
   searching.value = true
-  if (searchType === 'Auto') {
-    await searchAuto(input, isUrl)
-  } else if (searchType === 'Normal') {
-    await searchNormal(input, isUrl)
-  } else if (searchType === 'Bangumi') {
-    await searchBangumi(input, isUrl)
-  } else if (searchType === 'Cheese') {
-    await searchCheese(input, isUrl)
-  } else if (searchType === 'UserVideo') {
-    await searchUserVideo(input, isUrl)
-  } else if (searchType === 'Fav') {
-    await searchFav(input, isUrl)
-  } else {
-    message.error('未知的搜索类型')
+  try {
+    if (searchType === 'Auto') {
+      await searchAuto(input, isUrl)
+    } else if (searchType === 'Normal') {
+      await searchNormal(input, isUrl)
+    } else if (searchType === 'Bangumi') {
+      await searchBangumi(input, isUrl)
+    } else if (searchType === 'Cheese') {
+      await searchCheese(input, isUrl)
+    } else if (searchType === 'UserVideo') {
+      await searchUserVideo(input, isUrl)
+    } else if (searchType === 'Fav') {
+      await searchFav(input, isUrl)
+    } else {
+      message.error('未知的搜索类型')
+    }
+  } finally {
+    searching.value = false
   }
-  searching.value = false
 }
 
 async function searchAuto(input: string, isUrl: boolean) {
@@ -364,7 +367,7 @@ defineExpose({ search })
       <BangumiPanel v-else-if="'Bangumi' in searchResult" :bangumi-result="searchResult.Bangumi" />
       <CheesePanel v-else-if="'Cheese' in searchResult" :cheese-result="searchResult.Cheese" />
       <UserVideoPanel v-else-if="'UserVideo' in searchResult" v-model:user-video-result="searchResult.UserVideo" />
-      <FavPanel v-else-if="'Fav' in searchResult" :fav-info="searchResult.Fav" />
+      <FavPanel v-else-if="'Fav' in searchResult" v-model:fav-info="searchResult.Fav" />
     </div>
   </div>
 </template>

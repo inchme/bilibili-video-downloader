@@ -2,13 +2,17 @@
 import { ref, watchEffect, computed, nextTick, DeepReadonly, watch, useTemplateRef } from 'vue'
 import { PartialSelectionOptions, SelectionArea, SelectionEvent } from '@viselect/vue'
 import { commands } from '../../../bindings.ts'
-import { DropdownOption, NDropdown, NIcon } from 'naive-ui'
+import { DropdownOption, NButton, NDropdown, NIcon, NInput, NSelect, SelectOption } from 'naive-ui'
 import { PhPause, PhChecks, PhTrash, PhCaretRight, PhArrowClockwise } from '@phosphor-icons/vue'
 import { useStore } from '../../../store.ts'
 import DownloadProgress from './DownloadProgress.vue'
 import { ProgressData } from '../DownloadPane.vue'
 
 const store = useStore()
+
+type StatusFilter = 'All' | 'Downloading' | 'Pending' | 'Paused' | 'Failed'
+const statusFilter = ref<StatusFilter>('All')
+const searchKeyword = ref<string>('')
 
 const selectionOptions: PartialSelectionOptions = {
   selectables: '.selectable',
@@ -53,10 +57,85 @@ const uncompletedProgresses = computed<[string, DeepReadonly<ProgressData>][]>((
     }),
 )
 
+const statusFilterOptions = computed<SelectOption[]>(() => {
+  let downloading = 0
+  let pending = 0
+  let paused = 0
+  let failed = 0
+  for (const [, p] of uncompletedProgresses.value) {
+    if (p.state === 'Downloading') downloading += 1
+    else if (p.state === 'Pending') pending += 1
+    else if (p.state === 'Paused') paused += 1
+    else if (p.state === 'Failed') failed += 1
+  }
+  return [
+    { label: `全部 (${uncompletedProgresses.value.length})`, value: 'All' },
+    { label: `下载中 (${downloading})`, value: 'Downloading' },
+    { label: `排队中 (${pending})`, value: 'Pending' },
+    { label: `已暂停 (${paused})`, value: 'Paused' },
+    { label: `下载失败 (${failed})`, value: 'Failed' },
+  ]
+})
+
+const filteredProgresses = computed<[string, DeepReadonly<ProgressData>][]>(() => {
+  const keyword = searchKeyword.value.trim().toLowerCase()
+  return uncompletedProgresses.value.filter(([, p]) => {
+    if (statusFilter.value !== 'All' && p.state !== statusFilter.value) {
+      return false
+    }
+    if (keyword === '') {
+      return true
+    }
+    return (
+      p.episode_title.toLowerCase().includes(keyword) ||
+      p.collection_title.toLowerCase().includes(keyword) ||
+      (p.part_title ?? '').toLowerCase().includes(keyword) ||
+      (p.bvid ?? '').toLowerCase().includes(keyword)
+    )
+  })
+})
+
+const resumableIds = computed<string[]>(() =>
+  uncompletedProgresses.value
+    .filter(([, { state }]) => state === 'Paused' || state === 'Failed')
+    .map(([taskId]) => taskId),
+)
+
+const pausableIds = computed<string[]>(() =>
+  uncompletedProgresses.value
+    .filter(([, { state }]) => state === 'Downloading' || state === 'Pending')
+    .map(([taskId]) => taskId),
+)
+
+const failedIds = computed<string[]>(() =>
+  uncompletedProgresses.value.filter(([, { state }]) => state === 'Failed').map(([taskId]) => taskId),
+)
+
+function resumeAllTasks() {
+  if (resumableIds.value.length > 0) {
+    commands.resumeDownloadTasks(resumableIds.value)
+  }
+}
+
+function pauseAllTasks() {
+  if (pausableIds.value.length > 0) {
+    commands.pauseDownloadTasks(pausableIds.value)
+  }
+}
+
+function retryFailedTasks() {
+  if (failedIds.value.length > 0) {
+    commands.resumeDownloadTasks(failedIds.value)
+  }
+}
+
 const PAGE_SIZE = 20
 const currentPage = ref<number>(1)
 const pageCount = computed<number>(() => {
-  return Math.ceil(uncompletedProgresses.value.length / PAGE_SIZE)
+  return Math.max(1, Math.ceil(filteredProgresses.value.length / PAGE_SIZE))
+})
+watch([statusFilter, searchKeyword], () => {
+  currentPage.value = 1
 })
 watchEffect(() => {
   if (currentPage.value > pageCount.value) {
@@ -67,14 +146,14 @@ watchEffect(() => {
 const currentPageProgresses = computed<[string, DeepReadonly<ProgressData>][]>(() => {
   const start = (currentPage.value - 1) * PAGE_SIZE
   const end = start + PAGE_SIZE
-  return uncompletedProgresses.value.slice(start, end)
+  return filteredProgresses.value.slice(start, end)
 })
 
 watchEffect(() => {
-  // 保证selectedIds中的任务ID都在uncompletedProgresses中
-  const uncompletedIds = new Set(uncompletedProgresses.value.map(([taskId]) => taskId))
+  // 保证selectedIds中的任务ID都在filteredProgresses中，避免误操作被筛选隐藏的任务
+  const filteredIds = new Set(filteredProgresses.value.map(([taskId]) => taskId))
   for (const taskId of selectedIds.value) {
-    if (!uncompletedIds.has(taskId)) {
+    if (!filteredIds.has(taskId)) {
       selectedIds.value.delete(taskId)
     }
   }
@@ -122,7 +201,7 @@ function useDropdown() {
       ),
       props: {
         onClick: () => {
-          uncompletedProgresses.value.forEach(([taskId]) => selectedIds.value.add(taskId))
+          filteredProgresses.value.forEach(([taskId]) => selectedIds.value.add(taskId))
           dropdownShowing.value = false
         },
       },
@@ -137,7 +216,9 @@ function useDropdown() {
       ),
       props: {
         onClick: () => {
-          commands.resumeDownloadTasks(Array.from(selectedIds.value))
+          if (selectedIds.value.size > 0) {
+            commands.resumeDownloadTasks(Array.from(selectedIds.value))
+          }
           dropdownShowing.value = false
         },
       },
@@ -152,7 +233,9 @@ function useDropdown() {
       ),
       props: {
         onClick: () => {
-          commands.pauseDownloadTasks(Array.from(selectedIds.value))
+          if (selectedIds.value.size > 0) {
+            commands.pauseDownloadTasks(Array.from(selectedIds.value))
+          }
           dropdownShowing.value = false
         },
       },
@@ -167,7 +250,9 @@ function useDropdown() {
       ),
       props: {
         onClick: () => {
-          commands.restartDownloadTasks(Array.from(selectedIds.value).reverse())
+          if (selectedIds.value.size > 0) {
+            commands.restartDownloadTasks(Array.from(selectedIds.value).reverse())
+          }
           dropdownShowing.value = false
         },
       },
@@ -182,7 +267,9 @@ function useDropdown() {
       ),
       props: {
         onClick: () => {
-          commands.deleteDownloadTasks(Array.from(selectedIds.value))
+          if (selectedIds.value.size > 0) {
+            commands.deleteDownloadTasks(Array.from(selectedIds.value))
+          }
           dropdownShowing.value = false
         },
       },
@@ -213,15 +300,22 @@ defineExpose({
 </script>
 
 <template>
-  <div class="h-full flex flex-col overflow-auto">
-    <SelectionArea ref="selectionAreaRef" :options="selectionOptions" @move="updateSelectedIds" @start="unselectAll" />
-    <div class="h-full flex flex-col uncompleted-progresses-selection-container px-2" @contextmenu="showDropdown">
-      <div class="flex">
-        <span class="animate-pulse text-violet">
-          左键拖动进行框选，右键打开菜单，双击暂停/继续，失败的任务也可以继续
-        </span>
+  <div class="h-full flex flex-col overflow-hidden">
+    <div class="flex items-center flex-wrap gap-2 px-2 mb-1 flex-shrink-0">
+      <span class="animate-pulse text-violet">左键拖动进行框选，右键打开菜单，双击暂停/继续，失败的任务也可以继续</span>
+      <div v-if="uncompletedProgresses.length > 0" class="ml-auto flex items-center flex-wrap gap-2">
+        <n-select size="tiny" class="w-28" v-model:value="statusFilter" :options="statusFilterOptions" />
+        <n-input size="tiny" class="w-40" v-model:value="searchKeyword" clearable placeholder="筛选标题/BV..." />
+        <n-button size="tiny" :disabled="resumableIds.length === 0" @click="resumeAllTasks">全部继续</n-button>
+        <n-button size="tiny" :disabled="pausableIds.length === 0" @click="pauseAllTasks">全部暂停</n-button>
+        <n-button v-if="failedIds.length > 0" size="tiny" type="error" @click="retryFailedTasks">
+          重试失败 ({{ failedIds.length }})
+        </n-button>
       </div>
+    </div>
 
+    <SelectionArea ref="selectionAreaRef" :options="selectionOptions" @move="updateSelectedIds" @start="unselectAll" />
+    <div class="flex-1 flex flex-col uncompleted-progresses-selection-container px-2" @contextmenu="showDropdown">
       <DownloadProgress
         v-for="[taskId, p] in currentPageProgresses"
         :key="taskId"

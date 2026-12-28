@@ -9,7 +9,7 @@ import {
   AudioQuality,
 } from '../../../bindings'
 import { ProgressData } from '../DownloadPane.vue'
-import { NButton, NCheckbox, NSelect, NTooltip, SelectOption } from 'naive-ui'
+import { NButton, NCheckbox, NSelect, NTooltip, SelectOption, useMessage } from 'naive-ui'
 import { getAudioQualityName, getCodecTypeName, getVideoQualityName } from '../../../utils'
 
 type VideoFormatOption = SelectOption & {
@@ -23,8 +23,14 @@ const props = defineProps<{
   destroyDialog: () => void
 }>()
 
+const message = useMessage()
 const progressData = ref<ProgressData>(JSON.parse(JSON.stringify(props.p)))
 const availableMediaFormats = ref<AvailableMediaFormats>()
+const loadingFormats = ref<boolean>(false)
+
+const selectedVideoFormatValue = computed<string>(() => {
+  return toVideoFormatSelectValue(progressData.value.video_task.video_quality, progressData.value.video_task.codec_type)
+})
 
 const videoFormatOptions = computed<VideoFormatOption[]>(() => {
   const priorityOption: VideoFormatOption = {
@@ -93,16 +99,41 @@ onMounted(async () => {
     return
   }
 
-  const result = await commands.getAvailableMediaFormats(params)
-  if (result.status === 'error') {
-    console.error(result.error)
-    return
-  }
+  loadingFormats.value = true
+  try {
+    const result = await commands.getAvailableMediaFormats(params)
+    if (result.status === 'error') {
+      console.error(result.error)
+      message.error('获取可用画质/音质列表失败，仍可按优先级自动选择')
+      return
+    }
 
-  availableMediaFormats.value = result.data
+    availableMediaFormats.value = result.data
+  } finally {
+    loadingFormats.value = false
+  }
 })
 
 async function restartDownloadTask() {
+  const hasAnySelected =
+    progressData.value.video_task.selected ||
+    progressData.value.audio_task.selected ||
+    progressData.value.video_process_task.merge_selected ||
+    progressData.value.video_process_task.embed_chapter_selected ||
+    progressData.value.video_process_task.embed_skip_selected ||
+    progressData.value.subtitle_task.selected ||
+    progressData.value.danmaku_task.xml_selected ||
+    progressData.value.danmaku_task.ass_selected ||
+    progressData.value.danmaku_task.json_selected ||
+    progressData.value.cover_task.selected ||
+    progressData.value.nfo_task.selected ||
+    progressData.value.json_task.selected
+
+  if (!hasAnySelected) {
+    message.warning('请至少选择一项下载内容')
+    return
+  }
+
   await commands.restartDownloadTask({
     task_id: progressData.value.task_id,
 
@@ -206,6 +237,7 @@ function toVideoFormatSelectValue(videoQuality: VideoQuality, codecType: CodecTy
           :consistent-menu-width="false"
           size="small"
           menu-size="small"
+          :loading="loadingFormats"
           :theme-overrides="{
             peers: {
               InternalSelectMenu: {
@@ -213,9 +245,7 @@ function toVideoFormatSelectValue(videoQuality: VideoQuality, codecType: CodecTy
               },
             },
           }"
-          :default-value="
-            toVideoFormatSelectValue(progressData.video_task.video_quality, progressData.video_task.codec_type)
-          "
+          :value="selectedVideoFormatValue"
           :options="videoFormatOptions"
           @update:value="handleVideoFormatSelectUpdate" />
       </div>
@@ -226,6 +256,7 @@ function toVideoFormatSelectValue(videoQuality: VideoQuality, codecType: CodecTy
           :consistent-menu-width="false"
           size="small"
           menu-size="small"
+          :loading="loadingFormats"
           v-model:value="progressData.audio_task.audio_quality"
           :options="audioFormatOptions" />
       </div>

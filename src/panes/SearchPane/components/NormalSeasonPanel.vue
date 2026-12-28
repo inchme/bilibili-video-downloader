@@ -98,8 +98,9 @@ watch(currentSectionIndex, () => {
 watch(
   () => props.normalResult,
   async () => {
-    currentSectionIndex.value = props.ugcSeason.sections.findIndex((s) =>
-      s.episodes.some((ep) => ep.aid === props.normalResult.aid),
+    currentSectionIndex.value = Math.max(
+      0,
+      props.ugcSeason.sections.findIndex((s) => s.episodes.some((ep) => ep.aid === props.normalResult.aid)),
     )
 
     selectedIds.value = new Set([props.normalResult.aid])
@@ -128,6 +129,9 @@ watch(
 async function downloadCheckedEpisodes() {
   const currentSectionAids = new Set(currentSection.value.episodes.map((ep) => ep.aid))
   const aidsToDownload = Array.from(checkedIds.value).filter((aid) => currentSectionAids.has(aid))
+  if (aidsToDownload.length === 0) {
+    return
+  }
   // 创建下载任务
   await commands.createDownloadTasks({
     Normal: {

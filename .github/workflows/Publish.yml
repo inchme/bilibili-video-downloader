@@ -4,6 +4,12 @@ on:
   push:
     tags:
       - "v*"
+  workflow_dispatch:
+    inputs:
+      windows_only:
+        description: "Only build Windows installer and portable zip"
+        type: boolean
+        default: true
 
 env:
   REPO_NAME: bilibili-video-downloader
@@ -69,6 +75,7 @@ jobs:
           path: artifacts/*
 
   linux-build:
+    if: github.event_name != 'workflow_dispatch' || !inputs.windows_only
     needs: get-version
     env:
       VERSION: ${{ needs.get-version.outputs.VERSION }}
@@ -122,6 +129,7 @@ jobs:
           path: artifacts/*
 
   macos-build:
+    if: github.event_name != 'workflow_dispatch' || !inputs.windows_only
     needs: get-version
     env:
       VERSION: ${{ needs.get-version.outputs.VERSION }}
@@ -173,6 +181,7 @@ jobs:
           path: artifacts/*
 
   create-release:
+    if: github.event_name == 'push'
     needs: [ windows-build, linux-build, macos-build ]
     runs-on: ubuntu-latest
     permissions:
