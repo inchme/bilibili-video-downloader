@@ -248,7 +248,7 @@ jobs:
         run: |
           if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
             TAG="${INPUT_TAG:-v${APP_VERSION}-mod}"
-            NAME="${TAG}（基于原作者 v${APP_VERSION} 优化修改版）"
+            NAME="${TAG}（个人自用版 · 基于原作者 v${APP_VERSION} 修改）"
           else
             TAG="$REF_NAME"
             NAME="Desktop App v${APP_VERSION}"
@@ -266,7 +266,7 @@ jobs:
           name: ${{ steps.release_meta.outputs.name }}
           target_commitish: ${{ github.sha }}
           body: |
-            基于原作者 [lanyeeee/bilibili-video-downloader](https://github.com/lanyeeee/bilibili-video-downloader)（v${{ needs.windows-build.outputs.VERSION }}，MIT License）修改优化。
+            个人自用修改版，基于原作者 [lanyeeee/bilibili-video-downloader](https://github.com/lanyeeee/bilibili-video-downloader)（v${{ needs.windows-build.outputs.VERSION }}，MIT License）修改优化。
 
             ### 下载与升级说明
             - **`*_windows_x64_portable.zip`（推荐）**：便携版（内置 `bilibili-video-downloader.exe` 与 `com.lanyeeee.bilibili-video-downloader-ffmpeg.exe`）。先完全退出旧版程序，解压后覆盖放回原目录即可，保留原有登录状态、配置与已下载视频。

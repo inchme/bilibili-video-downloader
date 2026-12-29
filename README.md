@@ -2,15 +2,15 @@
     <img src="https://github.com/user-attachments/assets/a66896c7-33a6-463e-81fe-bacca3223191" style="align-self: center"/>
 </p>
 
-# 📺哔哩哔哩视频下载器
+# 📺哔哩哔哩视频下载器（个人自用版）
 
-> **说明**：本仓库为基于原作者项目 [lanyeeee/bilibili-video-downloader](https://github.com/lanyeeee/bilibili-video-downloader)（v0.2.1，MIT License）进行的个人修改与优化版本，重点修复了部分 CDN 节点 `403/404` 导致下载失败、特殊/高级弹幕转换报错等问题，并新增了收藏夹跨页全选、并发提速调度、下载筛选管理等功能。
+> **说明**：本仓库为**个人自用修改版**（仅用于日常自用与归档），基于原作者项目 [lanyeeee/bilibili-video-downloader](https://github.com/lanyeeee/bilibili-video-downloader)（v0.2.1，MIT License）修改优化，重点修复了部分 CDN 节点 `403/404` 下载失败、`412` 风控限制与特殊/高级弹幕转换报错等问题，并新增了收藏夹跨页全选、并发提速调度与下载筛选管理等功能。
 
 哔哩哔哩 bilibili B站 视频 下载器，普通视频、充电视频、番剧、电视剧、电影、课程 全都支持下载，图形界面 + nfo刮削 + 广告标记 + 字幕下载 + 弹幕下载，轻松将视频加入emby等媒体库。
 
 ## 📥 快速下载
 
-请前往本修改版仓库的 [Release页面](https://github.com/inchme/bilibili-video-downloader/releases) 下载预编译的 Windows 程序（**注意：不要下到原作者旧版页面**）：
+请前往本自用版仓库的 [Release页面](https://github.com/inchme/bilibili-video-downloader/releases) 下载预编译的 Windows 程序（**注意：不要下到原作者旧版页面**）：
 
 - **`bilibili-video-downloader_*_windows_x64_portable.zip`（推荐）**：便携版，解压后把 `bilibili-video-downloader.exe` 和 `com.lanyeeee.bilibili-video-downloader-ffmpeg.exe` 覆盖放回原目录即可使用，保留原有登录状态、配置与已下载视频。
 - **`bilibili-video-downloader_*_windows_x64.exe`**：NSIS 安装包，适合首次安装到系统目录的用户。
@@ -21,7 +21,7 @@
 
 ![](https://github.com/user-attachments/assets/73d4a9d7-644b-43f2-9b25-66212e8fd9a8)
 
-## 🚀 本修改版新增功能与修复
+## 🚀 个人自用版新增功能与修复
 
 - **CDN 容灾与 `403/404` 自动回退**：选流时自动避开易返回 `403` 的部分华为云节点（`mirrorhw` / `mirrorhwo1` / `estghw`），在分片返回 `403`/`404` 时自动切换备用链接或健康 `upos` 镜像域名重试，并加入连续失败熔断保护与超过 10 分钟的长任务链接自动刷新。
 - **并发提速与 4K 支持**：开启音视频流并行下载、2MB 分片、按活跃视频流公平调度与流式实时测速，在「下载任务」页顶部支持实时调整「同时下载」任务数（1–8）与「分片并发」数（1–32，立即生效）；普通视频、番剧、课程接口补齐 `fourk=1` 参数。
